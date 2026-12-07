@@ -1,0 +1,169 @@
+<?xml version="1.0"?>
+<!-- trex: two-wheel differential-drive robot with a rear ball caster.
+     Frames: base_footprint (on the ground) -> base_link (axle midpoint) -> wheels, caster. -->
+<robot name="trex" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!-- ===== Parameters (all SI units: metres, kilograms) =====
+       Change sizes here only; everything below is computed from these. -->
+  <xacro:property name="base_length" value="0.30"/>  <!-- chassis box, along x (forward) -->
+  <xacro:property name="base_width"  value="0.25"/>  <!-- along y (left) -->
+  <xacro:property name="base_height" value="0.10"/>  <!-- along z (up) -->
+  <xacro:property name="base_mass"   value="3.0"/>
+
+  <xacro:property name="wheel_radius"     value="0.05"/>
+  <xacro:property name="wheel_width"      value="0.03"/>
+  <xacro:property name="wheel_separation" value="0.30"/>  <!-- centre-to-centre distance between wheels -->
+  <xacro:property name="wheel_mass"       value="0.2"/>
+
+  <xacro:property name="caster_radius" value="0.025"/>
+  <xacro:property name="caster_mass"   value="0.05"/>
+
+  <xacro:property name="clearance"     value="0.025"/>  <!-- ground to underside of the box -->
+  <xacro:property name="chassis_x_off" value="-0.05"/>  <!-- box centre sits 5 cm behind the axle -->
+
+  <!-- Inertia formulas (box, cylinder, sphere) live in a separate reusable file. -->
+  <xacro:include filename="$(find trex_description)/urdf/inertial_macros.xacro"/>
+
+  <!-- ===== base_footprint: on the ground, directly under the axle midpoint.
+       Navigation uses this 2D frame. ===== -->
+  <link name="base_footprint"/>
+
+  <!-- ===== base_link: the axle midpoint, the point the robot turns about ===== -->
+  <link name="base_link">
+    <!-- visual = what you see, collision = what physics touches, inertial = mass/inertia.
+         All three use the same origin so they describe the same box. -->
+    <visual>
+      <!-- x: box shifted back by chassis_x_off.
+           z: measured from the axle (one wheel radius up): clearance + half box height - wheel radius. -->
+      <origin xyz="${chassis_x_off} 0 ${clearance + base_height/2 - wheel_radius}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${base_length} ${base_width} ${base_height}"/>
+      </geometry>
+      <material name="grey"><color rgba="0.7 0.7 0.7 1.0"/></material>
+    </visual>
+    <collision>
+      <origin xyz="${chassis_x_off} 0 ${clearance + base_height/2 - wheel_radius}" rpy="0 0 0"/>
+      <geometry>
+        <box size="${base_length} ${base_width} ${base_height}"/>
+      </geometry>
+    </collision>
+    <xacro:inertial_box mass="${base_mass}" x="${base_length}" y="${base_width}" z="${base_height}">
+      <origin xyz="${chassis_x_off} 0 ${clearance + base_height/2 - wheel_radius}" rpy="0 0 0"/>
+    </xacro:inertial_box>
+  </link>
+
+  <!-- base_link sits one wheel radius above the ground (the axle height). -->
+  <joint name="base_footprint_joint" type="fixed">
+    <parent link="base_footprint"/>
+    <child  link="base_link"/>
+    <origin xyz="0 0 ${wheel_radius}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- ===== Drive wheel macro: called twice, once per side.
+       y_reflect = +1 for left (+y), -1 for right (-y). ===== -->
+  <xacro:macro name="drive_wheel" params="prefix y_reflect">
+    <link name="${prefix}_wheel">
+      <!-- A URDF cylinder stands along z; roll by pi/2 lays it along y (the axle). -->
+      <visual>
+        <origin xyz="0 0 0" rpy="${pi/2} 0 0"/>
+        <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+        <material name="black"><color rgba="0.1 0.1 0.1 1.0"/></material>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="${pi/2} 0 0"/>
+        <geometry><sphere radius="${wheel_radius}"/></geometry>
+      </collision>
+      <!-- Same pi/2 roll, so the spin inertia (m r^2 / 2) lands on the y axis the wheel turns about. -->
+      <xacro:inertial_cylinder mass="${wheel_mass}" radius="${wheel_radius}" length="${wheel_width}">
+        <origin xyz="0 0 0" rpy="${pi/2} 0 0"/>
+      </xacro:inertial_cylinder>
+    </link>
+
+    <!-- continuous = spins forever with no limits; it turns about y. -->
+    <joint name="${prefix}_wheel_joint" type="continuous">
+      <parent link="base_link"/>
+      <child link="${prefix}_wheel"/>
+      <origin xyz="0 ${y_reflect * wheel_separation/2} 0" rpy="0 0 0"/>
+      <axis xyz="0 1 0"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:drive_wheel prefix="left"  y_reflect="1"/>
+  <xacro:drive_wheel prefix="right" y_reflect="-1"/>
+
+  <!-- ===== Rear ball caster: a third contact point so the robot doesn't tip back. ===== -->
+  <link name="caster_wheel">
+    <visual>
+      <geometry><sphere radius="${caster_radius}"/></geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <geometry><sphere radius="${caster_radius}"/></geometry>
+    </collision>
+    <xacro:inertial_sphere mass="${caster_mass}" radius="${caster_radius}">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </xacro:inertial_sphere>
+  </link>
+
+  <!-- fixed: the ball doesn't roll in sim; it slides instead (see the friction below).
+       x: 5 cm in from the back edge of the box.
+       z: ball centre one caster radius above the ground, measured from base_link. -->
+  <joint name="caster_wheel_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="caster_wheel"/>
+    <origin xyz="${chassis_x_off - base_length/2 + 0.05} 0 ${caster_radius - wheel_radius}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Gazebo-only: near-zero friction so the fixed ball slides freely, like a real caster. -->
+  <gazebo reference="caster_wheel">
+    <mu1>0.001</mu1>
+    <mu2>0.001</mu2>
+  </gazebo>
+
+  <!-- ===== ros2_control: what each wheel can be commanded to do and what it reports back.
+       Hardware = Gazebo's simulated motors. ===== -->
+  <ros2_control name="GazeboSimSystem" type="system">
+    <hardware>
+      <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+    </hardware>
+
+    <!-- Command: wheel speed in rad/s, clamped to +/-15 (0.5 m/s needs 10, plus headroom for turning).
+         States: position and velocity, which odometry reads. -->
+    <joint name="left_wheel_joint">
+      <command_interface name="velocity">
+        <param name="min">-15</param>
+        <param name="max">15</param>
+      </command_interface>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="right_wheel_joint">
+      <command_interface name="velocity">
+        <param name="min">-15</param>
+        <param name="max">15</param>
+      </command_interface>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+  </ros2_control>
+
+  <!-- Gazebo plugin that starts the controller manager inside the sim and loads controllers.yaml. -->
+  <gazebo>
+    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+      <parameters>$(find trex_description)/config/controllers.yaml</parameters>
+    </plugin>
+  </gazebo>
+
+  <gazebo>
+    <!-- Gazebo system plugins: filename = gz-sim-<name>-system, name = gz::sim::systems::<ClassName> -->
+    <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
+      <odom_frame>world</odom_frame>                            <!-- frame the true pose is expressed in -->
+      <robot_base_frame>base_footprint</robot_base_frame>       <!-- which of your frames is the URDF root? -->
+      <odom_publish_frequency>50</odom_publish_frequency>
+      <odom_topic>/ground_truth/odom</odom_topic>               <!-- Gazebo-side topic; you bridge it in part B -->
+      <dimensions>2</dimensions>                              <!-- 2 or 3? trex drives on a flat floor -->
+    </plugin>
+  </gazebo>
+
+</robot>

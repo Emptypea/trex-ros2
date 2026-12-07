@@ -1,0 +1,54 @@
+# controllers.yaml: settings for ros2_control, loaded by the gz_ros2_control plugin in the xacro.
+# Lives in trex_description/config/ (installed via "config" in CMakeLists.txt).
+#
+# Two sections:
+#   controller_manager -> WHICH controllers exist and how fast they run
+#   diff_cont          -> HOW the diff-drive controller behaves
+
+controller_manager:
+  ros__parameters:
+    update_rate: 100          # Hz: how often every controller reads states and writes commands
+    use_sim_time: true        # follow Gazebo's /clock, like every other node in the sim
+
+    # Declare each controller: <name you choose>: type: <package>/<class>.
+    # The names here are what the spawners in sim.launch.py ask for.
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster   # wheel states -> /joint_states (so TF moves the wheels)
+
+    diff_cont:
+      type: diff_drive_controller/DiffDriveController       # cmd_vel -> wheel speeds, wheel motion -> odometry
+
+    wheel_vel_cont:
+      type: velocity_controllers/JointGroupVelocityController  # wheel speeds -> joint commands
+
+diff_cont:
+  ros__parameters:
+    # Joint names must match the <joint> names in the xacro's ros2_control block.
+    left_wheel_names: ["left_wheel_joint"]
+    right_wheel_names: ["right_wheel_joint"]
+
+    # Robot geometry: must match the xacro EXACTLY, or odometry drifts.
+    #   wheel speed (rad/s) = (v -/+ w * separation/2) / radius
+    wheel_separation: 0.30    # metres, centre to centre of the wheels
+    wheel_radius: 0.05        # metres
+
+    # Odometry output: /diff_cont/odom topic plus the TF odom -> base_footprint.
+    publish_rate: 50.0        # Hz
+    odom_frame_id: odom       # world-fixed frame where the robot started
+    base_frame_id: base_footprint   # root of the URDF tree; base_link already has a parent
+    enable_odom_tf: true      # publish the odom -> base_footprint transform
+
+    # Safety: stop the wheels if no command arrives for this long (seconds).
+    cmd_vel_timeout: 0.5
+
+    # Speed limits applied to incoming commands.
+    linear.x.max_velocity: 0.7     # m/s forward
+    linear.x.min_velocity: -0.7    # m/s reverse
+    angular.z.max_velocity: 2.0    # rad/s turning left
+    angular.z.min_velocity: -2.0   # rad/s turning right
+
+wheel_vel_cont:
+  ros__parameters:
+    joints: 
+      - left_wheel_joint
+      - right_wheel_joint
