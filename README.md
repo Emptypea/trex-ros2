@@ -2,7 +2,11 @@
 
 **ROS 2 Jazzy · Gazebo Harmonic · ros2_control · Python**
 
-![trex following the test path](docs/trex_path.gif)
+![trex following the test path - animated](docs/trex_path_animated.gif)
+*Animation of the recorded Gazebo ground truth (0.6 m/s, my controller).*
+
+![trex in Gazebo(screen recording)](docs/trex_path.gif)
+*Screen recording of the same path in Gazebo.*
 
 I built a simulated two-wheeled robot, wrote my own diff-drive controller (kinematics and wheel odometry) and a pure-pursuit path follower, then benchmarked it against the stock `diff_drive_controller` from ros2_controllers, graded against Gazebo's ground truth.
 
