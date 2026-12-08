@@ -23,6 +23,7 @@ setup(
         ],
     },
     entry_points={
-        'console_scripts': ['drift_monitor = trex_eval.drift_monitor:main'],
+        'console_scripts': ['drift_monitor = trex_eval.drift_monitor:main', 
+                            'run_recorder = trex_eval.run_recorder:main'],
     },
 )
