@@ -24,6 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': ['drift_monitor = trex_eval.drift_monitor:main', 
-                            'run_recorder = trex_eval.run_recorder:main'],
+                            'run_recorder = trex_eval.run_recorder:main',
+                            'imu_stats = trex_eval.imu_stats:main'],
     },
 )

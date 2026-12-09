@@ -51,7 +51,8 @@ def generate_launch_description():
         package='ros_gz_bridge',
         executable='parameter_bridge',
         arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
-                   '/ground_truth/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry'],
+                   '/ground_truth/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
+                   '/imu@sensor_msgs/msg/Imu[gz.msgs.IMU'],
         output='screen',
     )
 

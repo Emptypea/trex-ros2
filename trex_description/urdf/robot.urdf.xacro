@@ -21,6 +21,12 @@
   <xacro:property name="clearance"     value="0.025"/>  <!-- ground to underside of the box -->
   <xacro:property name="chassis_x_off" value="-0.05"/>  <!-- box centre sits 5 cm behind the axle -->
 
+  <!-- IMU height above base_link (the axle), so the IMU sits on top of the chassis box.
+       Box top, measured from the axle: clearance (ground to box bottom) + base_height (box)
+       - wheel_radius (base_link is already one wheel radius above the ground)
+       = 0.025 + 0.10 - 0.05 = 0.075 m. -->
+  <xacro:property name="imu_z" value="${clearance + base_height - wheel_radius}"/>
+
   <!-- Inertia formulas (box, cylinder, sphere) live in a separate reusable file. -->
   <xacro:include filename="$(find trex_description)/urdf/inertial_macros.xacro"/>
 
@@ -118,6 +124,68 @@
   <gazebo reference="caster_wheel">
     <mu1>0.001</mu1>
     <mu2>0.001</mu2>
+  </gazebo>
+
+  <!-- ===== IMU (Project 2, step 2) =====
+       An IMU = gyroscope (angular velocity, rad/s) + accelerometer (specific force, m/s^2).
+       The EKF uses the gyro z axis (yaw rate) as a second, slip-proof measurement of omega. -->
+
+  <!-- imu_link: a bare frame. No visual (nothing to see), no collision (would join the physics),
+       no inertial (a few grams doesn't matter). An empty open/close pair is the same as a self-closing tag.
+       Gazebo merges fixed-joint links into their parent, so in Gazebo the sensor lives on the
+       chassis body, but it keeps this position, and gz_frame_id below keeps the ROS frame name. -->
+  <link name="imu_link"></link>
+
+  <!-- Fixed to base_link: x = 0, y = 0 puts it right above the axle midpoint, the point trex turns about.
+       Gyro: reads the same anywhere on a rigid body (every point turns at the same omega).
+       Accelerometer: does depend on position; away from the turn centre it also feels the
+       centripetal acceleration omega^2 * r, so mounting at x = 0 keeps it clean.
+       rpy = 0 0 0: IMU axes line up with the robot's (x forward, y left, z up).
+       On real hardware, measure this offset and rotation, because the filter trusts it. -->
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child  link="imu_link"/>
+    <origin xyz="0 0 ${imu_z}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Gazebo sensor attached to imu_link. Only Gazebo reads <gazebo> blocks; RViz and TF ignore them. -->
+  <gazebo reference="imu_link">
+    <sensor name="imu_sensor" type="imu">
+      <always_on>true</always_on>              <!-- run from the start, not only when someone listens -->
+      <update_rate>100</update_rate>           <!-- Hz, in sim time: same rate as trex_diff_drive's odometry -->
+      <topic>/imu</topic>                      <!-- Gazebo-side topic; sim.launch.py bridges it to ROS /imu
+                                                    (sensor_msgs/msg/Imu). A real IMU driver would publish
+                                                    the same topic, so the filter never knows the difference. -->
+      <gz_frame_id>imu_link</gz_frame_id>      <!-- header.frame_id in every ROS message. Without it Gazebo
+                                                    writes its own long scoped name, which TF doesn't know. -->
+      <imu>
+        <!-- Gyro noise, rad/s: white Gaussian, a fresh random value added to every sample.
+             stddev 0.002 rad/s (about 0.11 deg/s) is a rough cheap-IMU figure; match it to the
+             real IMU's datasheet later. imu_stats measures it back (expect 0.0018-0.0022).
+             mean 0 and no <bias_mean>: no bias here on purpose. Gyro bias is a fault we inject
+             ourselves in step 7, so the no-fault runs (S1) stay clean. -->
+        <angular_velocity>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.002</stddev></noise></z>  <!-- yaw rate: the axis the EKF uses -->
+        </angular_velocity>
+        <!-- Accelerometer noise, m/s^2. At rest it reads about +9.81 on z: it measures specific force
+             (the floor pushing up), not gravity's pull. The 2D EKF doesn't use it yet. -->
+        <linear_acceleration>
+          <x><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></x>
+          <y><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></y>
+          <z><noise type="gaussian"><mean>0</mean><stddev>0.02</stddev></noise></z>
+        </linear_acceleration>
+      </imu>
+      <!-- Gazebo also fills the message's orientation with a near-perfect value. Cheap real IMUs
+           don't give you that, so the filter never reads it (hardware-friendly, no sim shortcut). -->
+    </sensor>
+  </gazebo>
+
+  <!-- The Gazebo system that actually computes IMU sensors. Without it the <sensor> above exists but
+       never publishes. empty.sdf doesn't load it, so the robot brings it along. -->
+  <gazebo>
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
   </gazebo>
 
   <!-- ===== ros2_control: what each wheel can be commanded to do and what it reports back.
