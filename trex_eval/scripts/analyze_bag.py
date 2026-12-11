@@ -17,14 +17,50 @@ and answers four questions, each in a printed block + a plot:
   Q4  Is there a time offset between gyro and wheel stamps? (best-fit lag, in ms)
 
 Usage (ROS sourced, so rosbag2_py is importable):
-    python3 analyze_bag.py ~/trex_bags/testA_1_replay [--show]
-Writes <bag>/analysis.png next to the bag.
+    python3 analyze_bag.py ~/trex_bags/testA_1_replay [--show] [--ice] [--ice-from DIR]
+Writes <bag>/analysis.png (errors vs time) and <bag>/path.png (x-y paths) next to the bag.
+--ice draws the ice on path.png: from <bag>/ice.sdf + ice_xyz.txt if record_bag.sh saved them, else the
+step-7a rectangle. --ice-from DIR reads ice.sdf from another folder (replay_bag.sh: the recorded bag).
+Works on a raw recorded bag too (then: wheels + gyro only).
 """
 import os
 import sys
 
 import numpy as np
 import yaml
+
+
+# step 7 (S2): ice patch rectangle, must match the <pose>/<size> in trex_description/models/ice_patch.sdf
+ICE_X = (4.8, 7.2)
+ICE_Y = (0.15, 1.65)
+
+
+def ice_boxes(ice_dir):
+    """Ice boxes as (cx, cy, yaw, length, width) in world x, y, from ice.sdf + ice_xyz.txt in ice_dir.
+    Falls back to the step-7a rectangle when the folder has no ice.sdf."""
+    import xml.etree.ElementTree as ET
+    sdf, xyz = os.path.join(ice_dir or '', 'ice.sdf'), os.path.join(ice_dir or '', 'ice_xyz.txt')
+    if not ice_dir or not os.path.exists(sdf):
+        return [((ICE_X[0] + ICE_X[1]) / 2, (ICE_Y[0] + ICE_Y[1]) / 2, 0.0,
+                 ICE_X[1] - ICE_X[0], ICE_Y[1] - ICE_Y[0])]
+    ox, oy = (float(v) for v in open(xyz).read().split()[:2]) if os.path.exists(xyz) else (0.0, 0.0)
+    out = []
+    for col in ET.parse(sdf).getroot().iter('collision'):
+        p = col.find('pose')
+        px, py, yaw = (0.0, 0.0, 0.0)
+        if p is not None:
+            v = [float(t) for t in p.text.split()]
+            px, py, yaw = v[0], v[1], v[5]
+        sx, sy = (float(t) for t in col.find('geometry/box/size').text.split()[:2])
+        out.append((ox + px, oy + py, yaw, sx, sy))
+    return out
+
+
+def ref_path(n=400):
+    """The test path: 4 m straight, then y = 0.5 (1 - cos(2 pi (x - 4) / 4)) for x = 4..8."""
+    x = np.linspace(0.0, 8.0, n)
+    y = np.where(x < 4.0, 0.0, 0.5 * (1.0 - np.cos(2.0 * np.pi * (x - 4.0) / 4.0)))
+    return x, y
 
 
 # ----------------------------------------------------------------- bag reading
@@ -107,7 +143,7 @@ def best_lag(t_a, a, t_b, b, max_lag=0.10, step=0.001):
 
 
 # ----------------------------------------------------------------- main analysis
-def analyze(data, out_png=None, show=False):
+def analyze(data, out_png=None, show=False, ice=False, path_png=None, ice_dir=None):
     need = ['/ground_truth/odom', '/trex_cont/odom', '/imu']
     for n in need:
         if n not in data or not data[n]:
@@ -231,6 +267,29 @@ def analyze(data, out_png=None, show=False):
     if out_png:
         fig.savefig(out_png, dpi=110)
         print(f'\nplot saved: {out_png}')
+
+    # x-y paths: where each source THINKS the robot went vs where it really went
+    fig2, axp = plt.subplots(figsize=(11, 4.5))
+    if ice:
+        from matplotlib.patches import Polygon
+        for i, (cx, cy, yaw, L, W) in enumerate(ice_boxes(ice_dir)):
+            c, s_ = np.cos(yaw), np.sin(yaw)
+            corners = [(cx + c * a - s_ * b, cy + s_ * a + c * b)
+                       for a, b in ((-L/2, -W/2), (L/2, -W/2), (L/2, W/2), (-L/2, W/2))]
+            axp.add_patch(Polygon(corners, closed=True, color=(0.6, 0.85, 1.0), alpha=0.6, lw=0,
+                                  label='ice' if i == 0 else None))
+    rx, ry = ref_path()
+    axp.plot(rx, ry, 'k:', lw=1, label='planned path')
+    axp.plot(truth['x'], truth['y'], 'k', lw=2.5, label='truth')
+    for name, e in ests.items():
+        if name != 'gyro_only':
+            axp.plot(e['x'], e['y'], lw=1.2, label=name)
+    axp.set_aspect('equal'); axp.grid(True); axp.legend(loc='upper left', fontsize=8)
+    axp.set_xlabel('x [m]'); axp.set_ylabel('y [m]')
+    fig2.tight_layout()
+    if path_png:
+        fig2.savefig(path_png, dpi=110)
+        print(f'plot saved: {path_png}')
     if show:
         plt.show()
     return res
@@ -240,4 +299,9 @@ if __name__ == '__main__':
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     bag = os.path.expanduser(sys.argv[1].rstrip('/'))
-    analyze(read_bag(bag), os.path.join(bag, 'analysis.png'), show='--show' in sys.argv)
+    ice_dir = bag
+    if '--ice-from' in sys.argv:
+        ice_dir = os.path.expanduser(sys.argv[sys.argv.index('--ice-from') + 1].rstrip('/'))
+    analyze(read_bag(bag), os.path.join(bag, 'analysis.png'), show='--show' in sys.argv,
+            ice='--ice' in sys.argv or '--ice-from' in sys.argv, path_png=os.path.join(bag, 'path.png'),
+            ice_dir=ice_dir)

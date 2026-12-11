@@ -12,6 +12,8 @@ I built a simulated two-wheeled robot, wrote my own diff-drive controller (kinem
 
 **Result:** across 24 runs (2 controllers × 3 speeds × 4 runs), every run met all four targets. My controller **matched** the stock one: tracking RMS 0.87–1.31 cm, worst deviation ≤ 3.14 cm, odometry drift ≤ 0.13 %, final position error ≤ 2.31 cm.
 
+**Project 2 (in progress):** my own C++ EKF on the same robot, fusing wheel odometry with a simulated IMU. On nominal drives it halves the heading error (RMS 0.070° vs 0.142° for wheel odometry); on a split-μ ice test it keeps the heading within 0.4° where wheel odometry ends 45° off.
+
 ---
 
 ## How it fits together
@@ -35,7 +37,8 @@ The follower steers using the controller's **own odometry**, like a real robot w
 | --- | --- |
 | `trex_description` | URDF/xacro model, Gazebo launch, ros2_control config, ground-truth odometry plugin |
 | `trex_control` | `trex_diff_drive`: my controller (cmd_vel → wheel speeds; wheel angles → odometry + TF). `path_follower`: pure pursuit |
-| `trex_eval` | `run_recorder`: grades one run against ground truth. `drift_monitor`: live odometry vs truth. `scripts/`: one-command runs, the full benchmark, plots |
+| `trex_eval` | `run_recorder`: grades one run against ground truth. `drift_monitor`: live odometry vs truth. `scripts/`: one-command runs, the full benchmark, plots, rosbag record/replay and analysis for the EKF |
+| `trex_estimation` | *Work in progress:* my EKF (C++, Eigen, gtest) fusing wheel odometry and a simulated IMU; publishes `/trex_est/odom` |
 
 ## The math
 
@@ -108,7 +111,7 @@ cd .. && python3 scripts/plot_results.py
 - Slow down over the last ~0.3 m, so neither controller stops short of the goal.
 - Lookahead sweep (0.2 / 0.3 / 0.5 / 0.8 m) and speed-adaptive lookahead.
 - Port `trex_diff_drive` to a C++ ros2_control controller plugin.
-- Fill in the odometry covariance for an EKF (next project).
+- State estimation with an EKF: in progress in `trex_estimation` (Project 2).
 
 ## License
 

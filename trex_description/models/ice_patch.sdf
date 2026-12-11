@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+<!-- ice_patch.sdf: a slippery rectangle on the curve of the test path (Project 2, step 7, scenario S2).
+     Goes in: ~/ros2_ws/src/trex_description/models/ice_patch.sdf
+     record_bag.sh replaces the word ICE_MU below with a number (sed) and spawns the result into the
+     running world with:  ros2 run ros_gz_sim create -world empty -file <that file> -name ice_patch
+
+     Design (see STEP7A):
+       - centre (6.0, 0.9): the hump of the sine, where the curvature is largest (1.23 1/m at x = 6)
+       - 2.4 m along x (4.8 .. 7.2) by 1.5 m along y (0.15 .. 1.65): room to slide sideways and stay on it
+       - a 1 cm thick box whose TOP is 1 mm above the ground (answer Q4 in STEP7A: why not 0 mm?)
+       - analyze_bag.py draws the same rectangle (ICE_X, ICE_Y): if you change it here, change it there -->
+<sdf version="1.9">
+  <model name="ice_patch">
+    <!-- static = never moves, no mass needed; Gazebo never collides two static things with each other,
+         so the part of the box below the ground plane is harmless. -->
+    <static>true</static>
+
+    <!-- TODO 1: model pose "x y z roll pitch yaw" (metres, radians). The pose is the BOX CENTRE.
+         Choose z so that a 0.01 m thick box has its top at +0.001 m. -->
+    <pose>6.0 0.9 -0.004 0 0 0</pose>
+
+    <link name="link">
+      <collision name="collision">
+        <geometry>
+          <!-- TODO 2: box size "x y z" in metres (2.4 by 1.5, 1 cm thick) -->
+          <box><size>2.4 1.5 0.01</size></box>
+        </geometry>
+        <surface>
+          <friction>
+            <!-- TODO 3: Gazebo Harmonic's physics engine (DART) reads friction from the <ode> block:
+                 two tags, mu (primary direction) and mu2 (secondary direction). Set BOTH to the
+                 placeholder word ICE_MU (record_bag.sh swaps it for 0.05, 0.02, ...). -->
+            <ode>
+              <mu>ICE_MU</mu>
+              <mu2>ICE_MU</mu2>
+            </ode>
+          </friction>
+        </surface>
+      </collision>
+
+      <visual name="visual">
+        <!-- TODO 4: the same box geometry as the collision (what you see = what the wheels touch) -->
+        <geometry>
+          <box><size>2.4 1.5 0.01</size></box>
+        </geometry>
+        <material>   <!-- light blue, so you can see it in Gazebo -->
+          <ambient>0.6 0.85 1.0 1</ambient>
+          <diffuse>0.6 0.85 1.0 1</diffuse>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>
