@@ -1,4 +1,4 @@
-// Unit tests for the EKF. Step 8: 6 states (bias b added); tests 1-7 adapted, tests 8-12 new. Every expected number is worked out by hand (paper exercises)
+// Unit tests for the EKF. Step 8: 6 states (bias b added); tests 1-7 adapted, tests 8-12 new. Step 10: tests 13-15 (predict_accel), 16 (update_speed, v8.2). Every expected number is worked out by hand (paper exercises)
 // or by an independent method (finite differences), never copied from the code's output.
 #include <gtest/gtest.h>
 
@@ -243,4 +243,86 @@ TEST(Ekf, BiasIgnoredWithoutGyro)
   EXPECT_DOUBLE_EQ(ekf.bias(), 0.005);
   const double rw = EkfParams{}.gyro_bias_rw_std;   // the default, whatever it is (1e-5 since S3)
   EXPECT_NEAR(ekf.covariance()(kB, kB), 1e-6 + rw * rw * 0.01, 1e-15);
+}
+
+// ---------------------------------------------------------------- step 10 (S2b, v8): predict_accel
+// 13. One accel step by hand: v = 0.4, heading 0, a_x = -0.3, dt = 0.01.
+//     Pose moves with the OLD speed: x = 0.4 * 0.01 = 0.004. Then v = 0.4 - 0.3 * 0.01 = 0.397.
+//     From P = 0: P_vv = (slip_accel_std dt)^2 = (0.5 * 0.01)^2 = 2.5e-5  (predict() would give 0.25 * 0.01 = 2.5e-3).
+TEST(Ekf, PredictAccelByHand)
+{
+  Ekf ekf(EkfParams{});
+  Eigen::VectorXd x0 = Eigen::VectorXd::Zero(kStateSize);
+  x0(kV) = 0.4;
+  ekf.init(x0, Eigen::MatrixXd::Zero(kStateSize, kStateSize));
+  ekf.predict_accel(0.01, -0.3);
+  EXPECT_NEAR(ekf.state()(kX), 0.004, 1e-12);
+  EXPECT_NEAR(ekf.state()(kY), 0.0, 1e-12);
+  EXPECT_NEAR(ekf.state()(kV), 0.397, 1e-12);
+  EXPECT_NEAR(ekf.covariance()(kV, kV), 2.5e-5, 1e-15);
+  EXPECT_NEAR(ekf.covariance()(kW, kW), 1.0 * 1.0 * 0.01, 1e-15);   // w part unchanged: ang_accel_std^2 dt
+}
+
+// 14. With a_x = 0 the state moves exactly like predict(); only P_vv differs (every other entry identical).
+TEST(Ekf, PredictAccelZeroMatchesPredict)
+{
+  Eigen::VectorXd x0(kStateSize);
+  x0 << 1.0, 2.0, 0.3, 0.4, 0.5, 0.01;
+  const Eigen::MatrixXd P0 = Eigen::MatrixXd::Identity(kStateSize, kStateSize) * 1e-3;
+  Ekf a(EkfParams{}), b(EkfParams{});
+  a.init(x0, P0);
+  b.init(x0, P0);
+  a.predict(0.01);
+  b.predict_accel(0.01, 0.0);
+  for (int i = 0; i < kStateSize; ++i) {
+    EXPECT_NEAR(a.state()(i), b.state()(i), 1e-15);
+    for (int j = 0; j < kStateSize; ++j) {
+      if (i == kV && j == kV) {
+        continue;
+      }
+      EXPECT_NEAR(a.covariance()(i, j), b.covariance()(i, j), 1e-15) << "P(" << i << "," << j << ")";
+    }
+  }
+  EXPECT_NEAR(a.covariance()(kV, kV) - b.covariance()(kV, kV), 0.25 * 0.01 - 2.5e-5, 1e-15);
+}
+
+// 15. Paper exercise 6, Q2b: the S2 spin without wheels. v starts at 0.207, a_x = -0.296 for 0.7 s (70 steps),
+//     the gyro reports w going from -1.38 to 0. Speed: 0.207 - 0.296 * 0.7 = -0.0002 m/s (about 0).
+//     Path length (Euler, old v each step): sum_k (0.207 - 0.00296 k) * 0.01, k = 0..69
+//       = 0.1449 - 0.00296 * 0.01 * 2415 = 0.0734 m.
+//     A filter that believed the wheels (v = 0) would move 0 m: this is the slide v7.1 missed.
+TEST(Ekf, SpinSlideFromAccel)
+{
+  Ekf ekf(EkfParams{});
+  Eigen::VectorXd x0 = Eigen::VectorXd::Zero(kStateSize);
+  x0(kV) = 0.207;
+  x0(kW) = -1.38;
+  Eigen::MatrixXd P0 = Eigen::MatrixXd::Identity(kStateSize, kStateSize) * 1e-6;
+  P0(kB, kB) = 1e-8;
+  ekf.init(x0, P0);
+  double path = 0.0;
+  for (int k = 0; k < 70; ++k) {
+    ekf.update_gyro(-1.38 + (1.38 / 0.7) * 0.01 * k);   // no bias: the gyro reads the true w
+    const double x_before = ekf.state()(kX), y_before = ekf.state()(kY);
+    ekf.predict_accel(0.01, -0.296);
+    path += std::hypot(ekf.state()(kX) - x_before, ekf.state()(kY) - y_before);
+  }
+  EXPECT_NEAR(ekf.state()(kV), -0.0002, 1e-6);
+  EXPECT_NEAR(path, 0.0734, 0.001);
+  EXPECT_LT(ekf.state()(kTheta), -0.45);   // it turned right by about 0.48 rad (27 deg), as the gyro said
+}
+
+// 16. v8.2 speed anchor by hand. P_vv = 1e-4, v = 0.443 (a jittery wheel sample); anchor z = 0.400, std 0.005 (R = 2.5e-5).
+//     K = 1e-4 / (1e-4 + 2.5e-5) = 0.8;  v = 0.443 + 0.8 (0.400 - 0.443) = 0.4086;  P_vv = (1 - 0.8) 1e-4 = 2e-5.
+TEST(Ekf, SpeedAnchorByHand)
+{
+  Ekf ekf(EkfParams{});
+  Eigen::VectorXd x0 = Eigen::VectorXd::Zero(kStateSize);
+  x0(kV) = 0.443;
+  Eigen::MatrixXd P0 = Eigen::MatrixXd::Identity(kStateSize, kStateSize) * 1e-4;
+  ekf.init(x0, P0);
+  ekf.update_speed(0.400, 0.005);
+  EXPECT_NEAR(ekf.state()(kV), 0.4086, 1e-12);
+  EXPECT_NEAR(ekf.covariance()(kV, kV), 2e-5, 1e-15);
+  EXPECT_NEAR(ekf.state()(kW), 0.0, 1e-15);   // P is diagonal here: nothing else moves
 }

@@ -78,7 +78,6 @@ Eigen::MatrixXd Ekf::process_noise(double dt) const
   Q(kW, kW) = params_.ang_accel_std * params_.ang_accel_std * dt;
   // Step 8 (TODO 1): the bias is constant, but allowed to wander slowly (random walk, paper ex 4 Q3a),
   // so P_bb never collapses to 0 and the filter keeps learning b.
-  // TODO 1: Q(kB, kB) = sigma_bw^2 * dt  (sigma_bw = params_.gyro_bias_rw_std)
   Q(kB, kB) = params_.gyro_bias_rw_std * params_.gyro_bias_rw_std * dt;
   return Q;
 }
@@ -93,6 +92,23 @@ void Ekf::predict(double dt)
   const Eigen::MatrixXd F = jacobian(x_, dt);           // 1. linearise at x_k
   x_ = motion_model(x_, dt);                            // 2. move the state (nonlinear f)
   P_ = F * P_ * F.transpose() + process_noise(dt);      // 3. move + grow the uncertainty
+}
+
+// Step 10 (S2b), TODO 1: predict with the accelerometer. Same F as predict() (a_x is an input, not a
+// state, so df/dx does not change), same pose step, then the speed changes by a_x dt.
+// Q: the bias and w parts as in process_noise(dt); only Q_vv changes to (slip_accel_std dt)^2.
+void Ekf::predict_accel(double dt, double a_x)
+{
+  if (dt <= 0.0) {
+    return;
+  }
+  const Eigen::MatrixXd F = jacobian(x_, dt);           // linearise at x_k (before moving it)
+  x_ = motion_model(x_, dt);                            // pose moves with the OLD v (Euler)
+  x_(kV) += a_x * dt;                                   // then the measured acceleration changes v
+  Eigen::MatrixXd Q = process_noise(dt);
+  const double sv = params_.slip_accel_std * dt;
+  Q(kV, kV) = sv * sv;
+  P_ = F * P_ * F.transpose() + Q;
 }
 
 // Wheel odometry update: the sensor reports [v, w] (paper exercise 1, Q4a).
@@ -120,7 +136,7 @@ void Ekf::update_gyro(double w_meas)
   z << w_meas;
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, kStateSize);
   H(0, kW) = 1.0;
-  H(0, kB) = 1.0;  // TODO 2: one more H entry (paper ex 4, Q2a)
+  H(0, kB) = 1.0;   // TODO 2: the bias is part of what the gyro sees
   Eigen::MatrixXd R(1, 1);
   R(0, 0) = params_.gyro_std * params_.gyro_std;
   kalman_update(x_, P_, z, H, R);
@@ -132,8 +148,6 @@ void Ekf::update_gyro(double w_meas)
 // after a gyro update P_wb < 0, so pulling w down to 0 pushes b up to explain the gyro reading.
 void Ekf::update_zupt()
 {
-  // TODO 3: same shape as update_gyro: z = 0, H picks w only, R = zupt_std^2,
-  //   then kalman_update and re-wrap theta.
   Eigen::VectorXd z(1);
   z << 0.0;
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, kStateSize);
@@ -144,14 +158,26 @@ void Ekf::update_zupt()
   x_(kTheta) = wrap_angle(x_(kTheta));
 }
 
+// Step 10 (v8.2): speed pseudo-measurement, same pattern as update_zupt() but for v.
+void Ekf::update_speed(double v, double std)
+{
+  Eigen::VectorXd z(1);
+  z << v;
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, kStateSize);
+  H(0, kV) = 1.0;
+  Eigen::MatrixXd R(1, 1);
+  R(0, 0) = std * std;
+  kalman_update(x_, P_, z, H, R);
+  x_(kTheta) = wrap_angle(x_(kTheta));
+}
+
 // ZUPT gate (step 8, TODO 4). At rest the gyro deviation (gyro - b_hat) = (b - b_hat) + noise,
 // variance P_bb + R_gyro. 3 sigma of that, but never below `floor` (the old fixed 0.006 gate).
 // Start: P_bb = 4e-4 -> gate ~0.06, lets a 0.01 bias through but still blocks a 0.35 rad/s brake twist.
 double Ekf::zupt_gate(double floor) const
 {
-  // TODO 4: sigma = sqrt(P_bb + gyro_std^2); return the larger of floor and 3 * sigma.
-  double sigma = sqrt(P_(kB, kB) + params_.gyro_std * params_.gyro_std);
-  return std::max(floor, 3 * sigma);
+  const double sigma = std::sqrt(P_(kB, kB) + params_.gyro_std * params_.gyro_std);
+  return std::max(floor, 3.0 * sigma);
 }
 
 }  // namespace trex_estimation

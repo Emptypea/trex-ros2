@@ -1,9 +1,39 @@
 // ekf_node.cpp: trex's EKF as a ROS 2 node.
-//   in:  /trex_cont/odom (nav_msgs/Odometry, only its twist: v, w)   + /imu (sensor_msgs/Imu, only angular_velocity.z)
+//   in:  /trex_cont/odom (nav_msgs/Odometry, only its twist: v, w)   + /imu (sensor_msgs/Imu: angular_velocity.z,
+//        and since v8 linear_acceleration.x)
 //   out: /trex_est/odom  (nav_msgs/Odometry: pose x, y, theta + twist v, w + covariances)
 //        /trex_est/gyro_bias (geometry_msgs/Vector3Stamped: x = b_hat, y = its 1-sigma), step 8
 // All the maths lives in the trex_ekf library (step 4). This file only does ROS plumbing:
 // read messages, keep track of time, call predict/update, publish the result.
+//
+// v8 (step 10, S2b): SLIP DETECTOR + accelerometer while slipping. Same 6 states as v7.
+//   1. Each odometry interval, compare the gyro's turn rate (minus b_hat) with the wheels' w.
+//      slip_check (2026-12-14): normal driving differs by <= 0.10 rad/s, the split-ice spin by 1.40,
+//      so |gyro - b_hat - w_wheels| > slip_gate (0.15) means "a wheel is slipping".
+//   2. While slipping, the wheel twist is SKIPPED, both v and w: one slipping wheel corrupts both
+//      (paper exercise 6, Q1c and Q5d). The gyro still updates w as always.
+//   3. While slipping, v is moved by the forward accelerometer: predict_accel(dt, a_avg), where a_avg is
+//      the time-weighted mean of a_x over exactly the interval (same bookkeeping as the v6 gyro integral).
+//      Outside slips the accelerometer is ignored: integrating it all the time drifts (Q3).
+//   4. A slip is HELD for slip_hold (0.05 s) after the last interval that tripped the gate. Why: at the stop the
+//      body's turn rate swings from +0.27 through 0 to -1.38 rad/s within ~20 ms, while the wheels jump to w = 0.
+//      In the one interval where the gyro passes through ~0, gyro and wheels agree by accident, and an accepted
+//      "v = 0" would wipe out the 0.2-0.3 m/s the body still has. The hold bridges that hole. slip_hold:=0.0 shows it.
+//   5. v8.1 (2026-12-14, found on split_1): a slip ALSO starts when the wheel speed jumps by more than
+//      wheel_jump_gate (0.15 m/s) in one interval. 0.15 m/s in 10 ms is 15 m/s^2, more than friction can do
+//      (mu g = 9.8 with mu = 1), so the body cannot have done it: the wheels locked or spun. The stamp jitter
+//      only reaches ~0.08. Why: on split_1 the wheels stopped in the very interval where the gyro crossed 0
+//      (+0.27 -> -1.38), so the gyro test tripped 20 ms late and "v = 0" was accepted twice. v_hat fell to 0
+//      while the body still moved at 0.35 m/s, and the filter slid BACKWARDS to a 20 cm error.
+//   7. v8.3 (2026-12-14, user decision): slip_hold default 0. Ablation on split_1: 0.86 cm vs 4.85 with 0.05 s.
+//      Chosen AFTER seeing results; v8.2 (hold 0.05) results are reported too.
+//   6. v8.2 (2026-12-14, split_1 again): when a slip STARTS, anchor v to the wheels' AVERAGE speed over the last
+//      5 accepted intervals (distance / time, jitter-free) with update_speed(). Why: the filter's v follows each
+//      jittery wheel sample (odom_v_std 0.01 vs real +-0.04 jitter), and split_1's slip began right after a 0.444
+//      sample. The accel integration carried that +0.044 m/s for the whole 0.78 s slide: +4 cm of overcount.
+//   The order "odom update, then gyro update" became "decide slip, odom update (if no slip), gyro update".
+//   Both updates are linear, so for intervals without slip the result is the same as v7.1 (Kalman updates
+//   with independent noise commute), up to rounding. slip_detect:=false turns v8 back into v7.1.
 //
 // v7 (step 8, S3): the filter has a 6th state, the gyro bias b (ekf.hpp). Three changes here:
 //   1. The gyro reading is NEVER replaced any more. v4-v6 swapped it for 0 when ZUPT was on, which
@@ -57,6 +87,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <utility>
 #include <map>
 #include <memory>
 #include <string>
@@ -77,6 +109,7 @@ struct Measurement
   bool is_odom{false};   // true: odometry [v, w]; false: gyro [w]
   double v{0.0};
   double w{0.0};
+  double ax{0.0};        // v8: forward acceleration (gyro messages only), m/s^2
   builtin_interfaces::msg::Time stamp;
 };
 
@@ -105,6 +138,12 @@ public:
     zupt_gyro_gate_ = declare_parameter<double>("zupt_gyro_gate", 0.006);
     // v7: how unsure we are about b at start (1 sigma, rad/s): "|b| < ~0.02" for a cheap MEMS gyro.
     bias_init_std_ = declare_parameter<double>("bias_init_std", 0.02);
+    // v8 slip detector: |gyro - b_hat - w_wheels| above this (rad/s) = a wheel slips. slip_detect:=false = v7.1.
+    slip_detect_ = declare_parameter<bool>("slip_detect", true);
+    slip_gate_ = declare_parameter<double>("slip_gate", 0.15);
+    slip_hold_ = declare_parameter<double>("slip_hold", 0.0);   // s. v8.3: 0 (was 0.05; the wheel-jump trigger covers the start hole, the hold only integrated a_x past the stop)
+    wheel_jump_gate_ = declare_parameter<double>("wheel_jump_gate", 0.15);   // v8.1: m/s per odometry interval
+    slip_anchor_std_ = declare_parameter<double>("slip_anchor_std", 0.005);   // v8.2: m/s; <= 0 turns the anchor off
     // How long to hold messages before processing, so late ones can be sorted in (seconds).
     const double delay = declare_parameter<double>("queue_delay", 0.03);
     delay_ns_ = static_cast<int64_t>(delay * 1e9);
@@ -118,6 +157,7 @@ public:
     p.gyro_std = declare_parameter<double>("gyro_std", p.gyro_std);
     p.gyro_bias_rw_std = declare_parameter<double>("gyro_bias_rw_std", p.gyro_bias_rw_std);   // v7
     p.zupt_std = declare_parameter<double>("zupt_std", p.zupt_std);                           // v7
+    p.slip_accel_std = declare_parameter<double>("slip_accel_std", p.slip_accel_std);         // v8
     ekf_ = std::make_unique<Ekf>(p);
 
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
@@ -130,8 +170,9 @@ public:
     bias_pub_ = create_publisher<geometry_msgs::msg::Vector3Stamped>(bias_topic, 50);   // v7
 
     RCLCPP_INFO(
-      get_logger(), "EKF: %s + %s -> %s (use_imu=%s, zupt=%s)", odom_topic.c_str(), imu_topic.c_str(),
-      output_topic.c_str(), use_imu_ ? "true" : "false", zupt_ ? "true" : "false");
+      get_logger(), "EKF: %s + %s -> %s (use_imu=%s, zupt=%s, slip_detect=%s, gate %.3f)", odom_topic.c_str(),
+      imu_topic.c_str(), output_topic.c_str(), use_imu_ ? "true" : "false", zupt_ ? "true" : "false",
+      slip_detect_ ? "true" : "false", slip_gate_);
   }
 
 private:
@@ -160,6 +201,9 @@ private:
     Measurement m;
     m.is_odom = false;
     m.w = msg->angular_velocity.z;
+    // v8 (TODO 2): the forward acceleration. The IMU sits at the axle midpoint with rpy = 0, so its x axis
+    // is the robot's forward axis and there is no lever arm in x or y (step 2).
+    m.ax = msg->linear_acceleration.x;
     m.stamp = msg->header.stamp;
     enqueue(m);
   }
@@ -203,10 +247,10 @@ private:
       P0(kTheta, kTheta) = 1e-6;
       P0(kV, kV) = 1e-2;
       P0(kW, kW) = 1e-2;
-      // TODO 6: P0(kB, kB) from bias_init_std_   (b itself starts at 0: x0 is all zeros)
-      P0(kB, kB) = bias_init_std_ * bias_init_std_;
+      P0(kB, kB) = bias_init_std_ * bias_init_std_;   // v7: b starts at 0, very unsure (x0(kB) = 0)
       ekf_->init(x0, P0);
       last_time_ = t;
+      prev_odom_v_ = m.v;  // v8.1
       gyro_covered_ = t;   // v6: the gyro integral starts here (same clock type as the stamps)
       gyro_last_t_ = t;
       initialized_ = true;
@@ -228,15 +272,17 @@ private:
       // v7: the RAW reading goes in (never replaced by 0: at rest it is our measurement of b).
       const double w = m.w;
       // v7: remember the interval's largest deviation from the bias estimate, for the ZUPT gate.
-      // TODO 5: gyro_max_dev_ = the larger of itself and |w - b_hat|   (b_hat = ekf_->bias())
       gyro_max_dev_ = std::max(gyro_max_dev_, std::abs(w - ekf_->bias()));
       // v6: this reading stands for the time since the integral's end (gyro_covered_) up to its
       // own stamp: add rate x time, then move the end up to this stamp.
       if (t > gyro_covered_) {
-        gyro_int_ += w * (t - gyro_covered_).seconds();
+        const double span = (t - gyro_covered_).seconds();
+        gyro_int_ += w * span;
+        acc_int_ += m.ax * span;   // v8 (TODO 3): the accel shares the gyro's time bookkeeping
         gyro_covered_ = t;
       }
       gyro_last_w_ = w;
+      acc_last_ = m.ax;            // v8 (TODO 3)
       gyro_last_t_ = t;
       have_gyro_ = true;
       return;
@@ -245,36 +291,76 @@ private:
     // Odometry for the interval (last_time_, t]: the filter is still at last_time_.
     // v7: were the wheels still over THIS interval? (Odometry is the judge: ~1e-11 at rest.)
     const bool still = std::abs(m.v) < zupt_still_v_ && std::abs(m.w) < zupt_still_w_;
-    // 1. Correct the RATES with what was measured over this interval: wheels, then the gyro.
-    ekf_->update_odom(m.v, m.w);
     const double dt = (t - last_time_).seconds();
     // Dropout guard: only use the gyro if a reading arrived in the last 50 ms.
     const bool gyro_fresh = have_gyro_ && (t - gyro_last_t_).seconds() < 0.05;
-    if (gyro_fresh && dt > 0.0) {
+    const bool have_rates = gyro_fresh && dt > 0.0;
+    // 1. The IMU's averages over exactly (last_time_, t]. v8 computes them FIRST: the slip test needs w_avg.
+    double w_avg = 0.0;
+    double a_avg = 0.0;
+    if (have_rates) {
       // The last reading came before t: let it also stand for the sliver up to t, so the
-      // integral covers exactly (last_time_, t].
+      // integrals cover exactly (last_time_, t].
       if (t > gyro_covered_) {
-        gyro_int_ += gyro_last_w_ * (t - gyro_covered_).seconds();
+        const double sliver = (t - gyro_covered_).seconds();
+        gyro_int_ += gyro_last_w_ * sliver;
+        acc_int_ += acc_last_ * sliver;   // v8 (TODO 4)
       }
-      // Average rate over exactly this interval. R stays gyro_std^2 (~1 reading per 10 ms).
-      const double w_avg = gyro_int_ / dt;
-      // v7.1: gate on the value the filter is actually GIVEN (a window with no new reading reuses the last one)
-      gyro_max_dev_ = std::max({gyro_max_dev_, std::abs(gyro_last_w_ - ekf_->bias()), std::abs(w_avg - ekf_->bias())});
+      w_avg = gyro_int_ / dt;   // R stays gyro_std^2 (~1 reading per 10 ms)
+      a_avg = acc_int_ / dt;    // v8 (TODO 4)
+    }
+
+    // 2. v8 (TODO 5): slip test. The gyro measures w + b, so compare (w_avg - b_hat) with the wheels' w.
+    const bool gyro_disagrees = have_rates && std::abs(w_avg - ekf_->bias() - m.w) > slip_gate_;
+    const bool wheel_jump = std::abs(m.v - prev_odom_v_) > wheel_jump_gate_;   // v8.1
+    prev_odom_v_ = m.v;
+    const bool tripped = slip_detect_ && (gyro_disagrees || wheel_jump);
+    if (tripped) {
+      slip_hold_until_ = t.seconds() + slip_hold_;   // plain seconds: rclcpp::Time of mixed clock types can't be compared
+    }
+    // Still slipping if the gate tripped now, OR we were slipping and the hold has not run out (the zero-crossing hole).
+    const bool slip = tripped || (slipping_ && t.seconds() < slip_hold_until_);
+
+    // v8.2: a slip starts -> anchor v to the wheels' average speed over the last few ACCEPTED intervals.
+    double anchor = 0.0;
+    if (slip && !slipping_ && slip_anchor_std_ > 0.0 && !recent_.empty()) {
+      double dist = 0.0, span_t = 0.0;
+      for (const auto & r : recent_) {
+        span_t += r.first;
+        dist += r.first * r.second;
+      }
+      anchor = dist / span_t;
+      ekf_->update_speed(anchor, slip_anchor_std_);
+    }
+    if (!slip && dt > 0.0) {          // only intervals the wheels are trusted for
+      recent_.emplace_back(dt, m.v);
+      if (recent_.size() > 5) {
+        recent_.pop_front();
+      }
+    }
+
+    // 3. Correct the RATES with what was measured over this interval: wheels (unless slipping), then the gyro.
+    if (!slip) {               // v8 (TODO 6): a slipping wheel makes BOTH v and w wrong, so skip the twist
+      ekf_->update_odom(m.v, m.w);
+    }
+    if (have_rates) {
+      // v7.1 (2026-12-14): the gate must judge the value the filter is actually GIVEN. An interval with no
+      // new reading reuses the last one through the sliver, and gyro_max_dev_ never saw it: at the stop
+      // that let ZUPT ("w = 0") fire while the gyro said 0.3 rad/s, and b_hat jumped to 0.009.
+      gyro_max_dev_ = std::max(
+        {gyro_max_dev_, std::abs(gyro_last_w_ - ekf_->bias()), std::abs(w_avg - ekf_->bias())});
       ekf_->update_gyro(w_avg);   // v7: H = [0 0 0 0 1 1] inside: the gyro sees w + b
       // v7 ZUPT: wheels still AND no reading of this interval looked like a real rotation.
-      // (gyro_max_dev_ used b_hat as it was when each reading arrived; the gate uses P_bb after the
-      // gyro update. Both change slowly, so the order hardly matters; the unit tests use this order.)
-      // TODO 7: if ZUPT is on (zupt_), the wheels are still, and gyro_max_dev_ is below
-      //   ekf_->zupt_gate(zupt_gyro_gate_): call ekf_->update_zupt() and count it in zupt_count_.
-      if (zupt_ && still && gyro_max_dev_ < ekf_->zupt_gate(zupt_gyro_gate_)) {
+      // v8: never while slipping ("still" wheels are exactly what a slip looks like).
+      if (zupt_ && still && !slip && gyro_max_dev_ < ekf_->zupt_gate(zupt_gyro_gate_)) {
         ekf_->update_zupt();
         ++zupt_count_;
       }
     }
-    gyro_int_ = 0.0;      // the next interval's integral starts at t
+    gyro_int_ = 0.0;      // the next interval's integrals start at t
+    acc_int_ = 0.0;       // v8
     gyro_covered_ = t;
-    // TODO 8: reset gyro_max_dev_ for the next interval
-    gyro_max_dev_ = 0.0;
+    gyro_max_dev_ = 0.0;  // v7: and so does its gate check
 
     if (still != wheels_still_) {   // log only when it changes, so we can see ZUPT switch on/off
       RCLCPP_INFO(
@@ -283,9 +369,25 @@ private:
         std::sqrt(ekf_->covariance()(kB, kB)), zupt_count_);
     }
     wheels_still_ = still;
+    if (slip) {
+      ++slip_count_;
+    }
+    if (slip != slipping_) {        // v8: log every slip start and end
+      RCLCPP_INFO(
+        get_logger(), "SLIP %s at t=%.3f (%s): gyro-b %.3f vs wheels %.3f rad/s, wheels v %.3f, v_hat %.3f m/s, "
+        "a_x %.2f m/s^2, anchor %.3f, %d slip intervals so far", slip ? "START" : "END", t.seconds(),
+        wheel_jump ? "wheel jump" : (gyro_disagrees ? "gyro" : "hold"), w_avg - ekf_->bias(), m.w, m.v,
+        ekf_->state()(kV), a_avg, anchor, slip_count_);
+    }
+    slipping_ = slip;
 
-    // 2. Move the pose across the interval with those corrected rates. ONE predict per interval.
-    ekf_->predict(dt);   // dt == 0 -> predict does nothing
+    // 4. Move the pose across the interval with those corrected rates. ONE predict per interval.
+    // v8 (TODO 6): while slipping, the measured forward acceleration moves v instead of the random-walk guess.
+    if (slip) {
+      ekf_->predict_accel(dt, a_avg);
+    } else {
+      ekf_->predict(dt);   // dt == 0 -> predict does nothing
+    }
     last_time_ = t;
     publish(m.stamp);   // the pose at the END of the interval, stamped t (100 Hz)
   }
@@ -332,10 +434,8 @@ private:
     geometry_msgs::msg::Vector3Stamped b;
     b.header.stamp = stamp;
     b.header.frame_id = "imu_link";
-    // TODO 9: b.vector.x = the bias estimate, b.vector.y = its 1-sigma (sqrt of P's bias diagonal)
-    b.vector.x = ekf_->bias();
-    b.vector.y = std::sqrt(ekf_->covariance()(kB, kB));
-    b.vector.z = 0.0;
+    b.vector.x = x(kB);
+    b.vector.y = std::sqrt(P(kB, kB));
     bias_pub_->publish(b);
   }
 
@@ -359,6 +459,18 @@ private:
   rclcpp::Time gyro_covered_;       // the integral covers up to this time
   rclcpp::Time gyro_last_t_;        // stamp of the newest gyro reading
   double gyro_last_w_{0.0};         // newest (gated) gyro reading, rad/s
+  double acc_int_{0.0};             // v8: integral of a_x since last_time_ (m/s), same span as gyro_int_
+  double acc_last_{0.0};            // v8: newest a_x reading (m/s^2)
+  bool slip_detect_{true};          // v8: slip detector on/off (off = v7.1)
+  double slip_gate_{0.15};          // v8: rad/s
+  double slip_hold_{0.0};           // v8.3: s (was 0.05)
+  double slip_hold_until_{0.0};     // v8: stamp (s) until which a slip is held
+  double wheel_jump_gate_{0.15};    // v8.1: m/s
+  double prev_odom_v_{0.0};         // v8.1: last interval's wheel speed
+  double slip_anchor_std_{0.005};   // v8.2: m/s
+  std::deque<std::pair<double, double>> recent_;   // v8.2: (dt, wheel v) of the last 5 accepted intervals
+  bool slipping_{false};            // v8: last interval was a slip (hold + logging)
+  int slip_count_{0};               // v8: slip intervals so far
   bool have_gyro_{false};           // any gyro reading seen yet
   bool initialized_{false};
   rclcpp::Time last_time_;
