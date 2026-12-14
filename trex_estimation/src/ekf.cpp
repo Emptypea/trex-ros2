@@ -1,4 +1,4 @@
-// ekf.cpp: trex's EKF (definitions). Declarations, state layout and parameters: ekf.hpp.
+// ekf.cpp: trex's EKF (definitions). Step 8: 6 states, the last one is the gyro bias b. Declarations, state layout and parameters: ekf.hpp.
 // Lives in trex_estimation/src/ekf.cpp, compiled into the trex_ekf library (CMakeLists.txt),
 // which the unit tests (test_ekf) and the step 5 ROS node both link.
 //
@@ -7,7 +7,8 @@
 //   update_odom(v, w)     or update_gyro(w): correct with a sensor, uncertainty shrinks
 #include "trex_estimation/ekf.hpp"
 
-#include <cmath>   // std::sin, std::cos, std::atan2
+#include <algorithm>   // std::max
+#include <cmath>       // std::sin, std::cos, std::atan2, std::sqrt
 
 #include "trex_estimation/kalman_update.hpp"   // step 3: y, S, K, x += K y, P = (I - K H) P
 
@@ -75,6 +76,10 @@ Eigen::MatrixXd Ekf::process_noise(double dt) const
   Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(kStateSize, kStateSize);
   Q(kV, kV) = params_.accel_std * params_.accel_std * dt;
   Q(kW, kW) = params_.ang_accel_std * params_.ang_accel_std * dt;
+  // Step 8 (TODO 1): the bias is constant, but allowed to wander slowly (random walk, paper ex 4 Q3a),
+  // so P_bb never collapses to 0 and the filter keeps learning b.
+  // TODO 1: Q(kB, kB) = sigma_bw^2 * dt  (sigma_bw = params_.gyro_bias_rw_std)
+  Q(kB, kB) = params_.gyro_bias_rw_std * params_.gyro_bias_rw_std * dt;
   return Q;
 }
 
@@ -106,19 +111,47 @@ void Ekf::update_odom(double v, double w)
   x_(kTheta) = wrap_angle(x_(kTheta));         // an update can nudge theta (correlations), re-wrap
 }
 
-// Gyro update: the sensor reports w only (paper exercise 1, Q4b).
-// R = your measured gyro variance (0.002^2 = 4e-6). It is 100x smaller than the odometry's
-// w variance, so on w the filter trusts the gyro ~100x more. That's what saves it on ice (test 7).
-void Ekf::update_gyro(double w)
+// Gyro update. Step 8: the gyro reports w + b, not w (paper exercise 4, Q2a): H = [0 0 0 0 1 1].
+// One reading can't tell w and b apart (Q4d); the wheels and the ZUPT can, through P_wb (Q4c).
+// R = your measured gyro variance (0.002^2 = 4e-6), 100x smaller than the odometry's w variance.
+void Ekf::update_gyro(double w_meas)
 {
   Eigen::VectorXd z(1);
-  z << w;
+  z << w_meas;
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, kStateSize);
   H(0, kW) = 1.0;
+  H(0, kB) = 1.0;  // TODO 2: one more H entry (paper ex 4, Q2a)
   Eigen::MatrixXd R(1, 1);
   R(0, 0) = params_.gyro_std * params_.gyro_std;
   kalman_update(x_, P_, z, H, R);
   x_(kTheta) = wrap_angle(x_(kTheta));
+}
+
+// ZUPT pseudo-measurement (step 8, TODO 3): "the robot is not turning", z = 0 for w only.
+// It never touches b directly (H has 0 in the b column). b moves through P_wb (paper ex 4, Q4c):
+// after a gyro update P_wb < 0, so pulling w down to 0 pushes b up to explain the gyro reading.
+void Ekf::update_zupt()
+{
+  // TODO 3: same shape as update_gyro: z = 0, H picks w only, R = zupt_std^2,
+  //   then kalman_update and re-wrap theta.
+  Eigen::VectorXd z(1);
+  z << 0.0;
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(1, kStateSize);
+  H(0, kW) = 1.0;
+  Eigen::MatrixXd R(1, 1);
+  R(0, 0) = params_.zupt_std * params_.zupt_std;
+  kalman_update(x_, P_, z, H, R);
+  x_(kTheta) = wrap_angle(x_(kTheta));
+}
+
+// ZUPT gate (step 8, TODO 4). At rest the gyro deviation (gyro - b_hat) = (b - b_hat) + noise,
+// variance P_bb + R_gyro. 3 sigma of that, but never below `floor` (the old fixed 0.006 gate).
+// Start: P_bb = 4e-4 -> gate ~0.06, lets a 0.01 bias through but still blocks a 0.35 rad/s brake twist.
+double Ekf::zupt_gate(double floor) const
+{
+  // TODO 4: sigma = sqrt(P_bb + gyro_std^2); return the larger of floor and 3 * sigma.
+  double sigma = sqrt(P_(kB, kB) + params_.gyro_std * params_.gyro_std);
+  return std::max(floor, 3 * sigma);
 }
 
 }  // namespace trex_estimation

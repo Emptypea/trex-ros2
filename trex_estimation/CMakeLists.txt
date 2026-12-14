@@ -1,4 +1,4 @@
-# CMakeLists.txt for trex_estimation, as of step 5 (complete: replace the whole file with this).
+# CMakeLists.txt for trex_estimation, as of step 8 (complete: replace the whole file with this).
 cmake_minimum_required(VERSION 3.8)
 project(trex_estimation)
 
@@ -11,6 +11,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)        # NEW in step 5: Odometry in and out
 find_package(Eigen3 REQUIRED)
+find_package(geometry_msgs REQUIRED)
 
 # The EKF maths as a library (step 4): used by the tests and by ekf_node.
 add_library(trex_ekf src/ekf.cpp)
@@ -28,7 +29,7 @@ ament_target_dependencies(imu_echo rclcpp sensor_msgs)
 # NEW in step 5: the EKF node = ROS plumbing (ekf_node.cpp) + the trex_ekf library.
 add_executable(ekf_node src/ekf_node.cpp)
 target_link_libraries(ekf_node trex_ekf)
-ament_target_dependencies(ekf_node rclcpp sensor_msgs nav_msgs)
+ament_target_dependencies(ekf_node rclcpp sensor_msgs nav_msgs geometry_msgs)
 
 install(TARGETS imu_echo ekf_node DESTINATION lib/${PROJECT_NAME})
 install(TARGETS trex_ekf

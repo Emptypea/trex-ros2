@@ -1,8 +1,19 @@
 // ekf_node.cpp: trex's EKF as a ROS 2 node.
 //   in:  /trex_cont/odom (nav_msgs/Odometry, only its twist: v, w)   + /imu (sensor_msgs/Imu, only angular_velocity.z)
 //   out: /trex_est/odom  (nav_msgs/Odometry: pose x, y, theta + twist v, w + covariances)
+//        /trex_est/gyro_bias (geometry_msgs/Vector3Stamped: x = b_hat, y = its 1-sigma), step 8
 // All the maths lives in the trex_ekf library (step 4). This file only does ROS plumbing:
 // read messages, keep track of time, call predict/update, publish the result.
+//
+// v7 (step 8, S3): the filter has a 6th state, the gyro bias b (ekf.hpp). Three changes here:
+//   1. The gyro reading is NEVER replaced any more. v4-v6 swapped it for 0 when ZUPT was on, which
+//      throws away the one measurement of b we get at rest (paper exercise 4, Q5b).
+//   2. ZUPT is now its own pseudo-measurement, ekf_->update_zupt() ("w = 0", R = zupt_std^2), applied
+//      AFTER the real gyro update. b is learned through P_wb (Q4c).
+//   3. The ZUPT gate compares |gyro - b_hat| (not |gyro|) with ekf_->zupt_gate(floor) =
+//      max(floor, 3 sqrt(P_bb + R_gyro)): ~0.06 rad/s at start while b is unknown, ~0.006 once learned.
+//      A real rotation with the wheels stopped (brake twist 0.35, S2 spin 1.38 rad/s) stays blocked.
+//      ZUPT is applied only if EVERY gyro reading of the interval passed the gate.
 //
 // v6 (step 6d): the gyro is INTEGRATED over exactly each odometry interval (time-weighted),
 // not averaged by count. Why: the odometry stamps jitter by +-1 ms and the gyro stamps sit almost
@@ -43,6 +54,7 @@
 // Lives in trex_estimation/src/ekf_node.cpp
 // Run: ros2 run trex_estimation ekf_node --ros-args -p use_sim_time:=true
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -51,12 +63,13 @@
 
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "geometry_msgs/msg/vector3_stamped.hpp"   // v7: the bias estimate
 #include "sensor_msgs/msg/imu.hpp"
 #include "trex_estimation/ekf.hpp"
 
 using trex_estimation::Ekf;
 using trex_estimation::EkfParams;
-using namespace trex_estimation;   // kX, kY, kTheta, kV, kW
+using namespace trex_estimation;   // kX, kY, kTheta, kV, kW, kB
 
 // One sensor reading waiting in the queue.
 struct Measurement
@@ -77,18 +90,21 @@ public:
     const auto odom_topic = declare_parameter<std::string>("odom_topic", "/trex_cont/odom");
     const auto imu_topic = declare_parameter<std::string>("imu_topic", "/imu");
     const auto output_topic = declare_parameter<std::string>("output_topic", "/trex_est/odom");
+    const auto bias_topic = declare_parameter<std::string>("bias_topic", "/trex_est/gyro_bias");   // v7
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     base_frame_ = declare_parameter<std::string>("base_frame", "base_footprint");
     use_imu_ = declare_parameter<bool>("use_imu", true);   // false = odometry-only filter (ablation)
 
-    // ZUPT (v4): while the wheels are still AND the gyro reads ~0, feed the filter w = 0 (not the noisy gyro).
-    // zupt:=false gives the plain v3 behaviour, for comparison on the same bag.
+    // ZUPT (v7): while the wheels are still AND every gyro reading of the interval is inside the gate,
+    // add the pseudo-measurement "w = 0" (after the real gyro update). zupt:=false turns it off.
     zupt_ = declare_parameter<bool>("zupt", true);
     zupt_still_v_ = declare_parameter<double>("zupt_still_v", 0.005);       // m/s: wheels count as still below this
     zupt_still_w_ = declare_parameter<double>("zupt_still_w", 0.005);       // rad/s
-    // 3 x gyro sigma (0.002): pure noise is inside this 99.7 % of the time; a real rotation
-    // (the brake twist peaks at ~0.35 rad/s) is far outside, so it still reaches the filter.
+    // v7: the gate is ekf_->zupt_gate(this floor) = max(floor, 3 sqrt(P_bb + R_gyro)), applied to
+    // |gyro - b_hat|. The floor is the old fixed 3 x gyro sigma (0.002).
     zupt_gyro_gate_ = declare_parameter<double>("zupt_gyro_gate", 0.006);
+    // v7: how unsure we are about b at start (1 sigma, rad/s): "|b| < ~0.02" for a cheap MEMS gyro.
+    bias_init_std_ = declare_parameter<double>("bias_init_std", 0.02);
     // How long to hold messages before processing, so late ones can be sorted in (seconds).
     const double delay = declare_parameter<double>("queue_delay", 0.03);
     delay_ns_ = static_cast<int64_t>(delay * 1e9);
@@ -100,6 +116,8 @@ public:
     p.odom_v_std = declare_parameter<double>("odom_v_std", p.odom_v_std);
     p.odom_w_std = declare_parameter<double>("odom_w_std", p.odom_w_std);
     p.gyro_std = declare_parameter<double>("gyro_std", p.gyro_std);
+    p.gyro_bias_rw_std = declare_parameter<double>("gyro_bias_rw_std", p.gyro_bias_rw_std);   // v7
+    p.zupt_std = declare_parameter<double>("zupt_std", p.zupt_std);                           // v7
     ekf_ = std::make_unique<Ekf>(p);
 
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
@@ -109,6 +127,7 @@ public:
       imu_topic, rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::Imu::ConstSharedPtr msg) {on_imu(msg);});
     pub_ = create_publisher<nav_msgs::msg::Odometry>(output_topic, 50);
+    bias_pub_ = create_publisher<geometry_msgs::msg::Vector3Stamped>(bias_topic, 50);   // v7
 
     RCLCPP_INFO(
       get_logger(), "EKF: %s + %s -> %s (use_imu=%s, zupt=%s)", odom_topic.c_str(), imu_topic.c_str(),
@@ -184,6 +203,8 @@ private:
       P0(kTheta, kTheta) = 1e-6;
       P0(kV, kV) = 1e-2;
       P0(kW, kW) = 1e-2;
+      // TODO 6: P0(kB, kB) from bias_init_std_   (b itself starts at 0: x0 is all zeros)
+      P0(kB, kB) = bias_init_std_ * bias_init_std_;
       ekf_->init(x0, P0);
       last_time_ = t;
       gyro_covered_ = t;   // v6: the gyro integral starts here (same clock type as the stamps)
@@ -204,12 +225,11 @@ private:
     if (!m.is_odom) {
       // v5/v6: a gyro reading does NOT move the filter in time. It is added to the interval's
       // integral, used at the next odometry message (which closes the same interval).
-      double w = m.w;
-      // ZUPT (v4): wheels still AND gyro inside the noise gate -> the true rate is 0.
-      // Outside the gate the gyro sees a real rotation the wheels can't (the brake twist): keep it.
-      if (zupt_ && wheels_still_ && std::abs(w) < zupt_gyro_gate_) {
-        w = 0.0;
-      }
+      // v7: the RAW reading goes in (never replaced by 0: at rest it is our measurement of b).
+      const double w = m.w;
+      // v7: remember the interval's largest deviation from the bias estimate, for the ZUPT gate.
+      // TODO 5: gyro_max_dev_ = the larger of itself and |w - b_hat|   (b_hat = ekf_->bias())
+      gyro_max_dev_ = std::max(gyro_max_dev_, std::abs(w - ekf_->bias()));
       // v6: this reading stands for the time since the integral's end (gyro_covered_) up to its
       // own stamp: add rate x time, then move the end up to this stamp.
       if (t > gyro_covered_) {
@@ -223,6 +243,8 @@ private:
     }
 
     // Odometry for the interval (last_time_, t]: the filter is still at last_time_.
+    // v7: were the wheels still over THIS interval? (Odometry is the judge: ~1e-11 at rest.)
+    const bool still = std::abs(m.v) < zupt_still_v_ && std::abs(m.w) < zupt_still_w_;
     // 1. Correct the RATES with what was measured over this interval: wheels, then the gyro.
     ekf_->update_odom(m.v, m.w);
     const double dt = (t - last_time_).seconds();
@@ -235,17 +257,30 @@ private:
         gyro_int_ += gyro_last_w_ * (t - gyro_covered_).seconds();
       }
       // Average rate over exactly this interval. R stays gyro_std^2 (~1 reading per 10 ms).
-      ekf_->update_gyro(gyro_int_ / dt);
+      const double w_avg = gyro_int_ / dt;
+      // v7.1: gate on the value the filter is actually GIVEN (a window with no new reading reuses the last one)
+      gyro_max_dev_ = std::max({gyro_max_dev_, std::abs(gyro_last_w_ - ekf_->bias()), std::abs(w_avg - ekf_->bias())});
+      ekf_->update_gyro(w_avg);   // v7: H = [0 0 0 0 1 1] inside: the gyro sees w + b
+      // v7 ZUPT: wheels still AND no reading of this interval looked like a real rotation.
+      // (gyro_max_dev_ used b_hat as it was when each reading arrived; the gate uses P_bb after the
+      // gyro update. Both change slowly, so the order hardly matters; the unit tests use this order.)
+      // TODO 7: if ZUPT is on (zupt_), the wheels are still, and gyro_max_dev_ is below
+      //   ekf_->zupt_gate(zupt_gyro_gate_): call ekf_->update_zupt() and count it in zupt_count_.
+      if (zupt_ && still && gyro_max_dev_ < ekf_->zupt_gate(zupt_gyro_gate_)) {
+        ekf_->update_zupt();
+        ++zupt_count_;
+      }
     }
     gyro_int_ = 0.0;      // the next interval's integral starts at t
     gyro_covered_ = t;
+    // TODO 8: reset gyro_max_dev_ for the next interval
+    gyro_max_dev_ = 0.0;
 
-    // ZUPT flag for the gyro readings that come next. Odometry is the judge: at rest its twist is
-    // exactly ~0 (1e-11 in the bag), while the gyro is noisy.
-    const bool still = std::abs(m.v) < zupt_still_v_ && std::abs(m.w) < zupt_still_w_;
     if (still != wheels_still_) {   // log only when it changes, so we can see ZUPT switch on/off
       RCLCPP_INFO(
-        get_logger(), "wheels %s at t=%.2f", still ? "STILL (ZUPT armed)" : "MOVING", t.seconds());
+        get_logger(), "wheels %s at t=%.2f, b_hat=%.5f (1-sigma %.1e) rad/s, %d ZUPTs so far",
+        still ? "STILL (ZUPT armed)" : "MOVING", t.seconds(), ekf_->bias(),
+        std::sqrt(ekf_->covariance()(kB, kB)), zupt_count_);
     }
     wheels_still_ = still;
 
@@ -292,19 +327,33 @@ private:
     out.twist.covariance[35] = P(kW, kW);
 
     pub_->publish(out);
+
+    // v7: the bias estimate, same stamp. x = b_hat, y = 1-sigma (sqrt P_bb), z unused.
+    geometry_msgs::msg::Vector3Stamped b;
+    b.header.stamp = stamp;
+    b.header.frame_id = "imu_link";
+    // TODO 9: b.vector.x = the bias estimate, b.vector.y = its 1-sigma (sqrt of P's bias diagonal)
+    b.vector.x = ekf_->bias();
+    b.vector.y = std::sqrt(ekf_->covariance()(kB, kB));
+    b.vector.z = 0.0;
+    bias_pub_->publish(b);
   }
 
   std::unique_ptr<Ekf> ekf_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_;
+  rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr bias_pub_;   // v7
   std::string odom_frame_;
   std::string base_frame_;
   bool use_imu_{true};
   bool zupt_{true};                 // v4: zero-velocity update on/off
   double zupt_still_v_{0.005};      // m/s: wheels still below this...
   double zupt_still_w_{0.005};      // rad/s: ...and this
-  double zupt_gyro_gate_{0.006};    // rad/s: only replace gyro readings smaller than this
+  double zupt_gyro_gate_{0.006};    // rad/s: v7 = the FLOOR of the gate (see zupt_gate)
+  double bias_init_std_{0.02};      // v7: start sigma of b (rad/s)
+  double gyro_max_dev_{0.0};        // v7: largest |gyro - b_hat| in the current interval
+  int zupt_count_{0};               // v7: how many ZUPTs applied (logged)
   bool wheels_still_{false};        // set by every odometry message, used by gyro messages
   double gyro_int_{0.0};            // v6: integral of the (gated) gyro rate since last_time_, in rad
   rclcpp::Time gyro_covered_;       // the integral covers up to this time
