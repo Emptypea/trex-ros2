@@ -6,6 +6,10 @@
 // All the maths lives in the trex_ekf library (step 4). This file only does ROS plumbing:
 // read messages, keep track of time, call predict/update, publish the result.
 //
+// Step 13 (UKF): parameter filter:=ekf (default, = v8.3) or filter:=ukf. The UKF (ukf.hpp) inherits everything from
+// the EKF and replaces only predict, so the SAME node logic (queue, slip detector, ZUPT, publish) runs for both.
+// Changes: N1 includes/usings, N2 the filter choice in the constructor, N3 the ukf_ view + the fallback log line.
+//
 // v8 (step 10, S2b): SLIP DETECTOR + accelerometer while slipping. Same 6 states as v7.
 //   1. Each odometry interval, compare the gyro's turn rate (minus b_hat) with the wheels' w.
 //      slip_check (2026-12-14): normal driving differs by <= 0.10 rad/s, the split-ice spin by 1.40,
@@ -91,6 +95,7 @@
 #include <utility>
 #include <map>
 #include <memory>
+#include <stdexcept>   // N1a, step 13: std::invalid_argument for a bad filter name
 #include <string>
 
 #include "nav_msgs/msg/odometry.hpp"
@@ -98,9 +103,12 @@
 #include "geometry_msgs/msg/vector3_stamped.hpp"   // v7: the bias estimate
 #include "sensor_msgs/msg/imu.hpp"
 #include "trex_estimation/ekf.hpp"
+#include "trex_estimation/ukf.hpp"   // N1a, step 13: the Ukf class
 
 using trex_estimation::Ekf;
 using trex_estimation::EkfParams;
+using trex_estimation::Ukf;          // N1b, step 13: so the code can say Ukf instead of trex_estimation::Ukf
+using trex_estimation::UkfParams;    // N1b
 using namespace trex_estimation;   // kX, kY, kTheta, kV, kW, kB
 
 // One sensor reading waiting in the queue.
@@ -158,7 +166,26 @@ public:
     p.gyro_bias_rw_std = declare_parameter<double>("gyro_bias_rw_std", p.gyro_bias_rw_std);   // v7
     p.zupt_std = declare_parameter<double>("zupt_std", p.zupt_std);                           // v7
     p.slip_accel_std = declare_parameter<double>("slip_accel_std", p.slip_accel_std);         // v8
-    ekf_ = std::make_unique<Ekf>(p);
+    // N2 (step 13): the same node runs either filter. Everything else in this file (queue, slip logic, ZUPT, publish)
+    // is shared; only predict differs, and ekf_->predict() reaches Ukf::predict through the virtual call (test_ukf test 7).
+    // Run with:  ros2 run trex_estimation ekf_node --ros-args -p filter:=ukf   (default "ekf" = exactly v8.3 as before)
+    const auto filter_name = declare_parameter<std::string>("filter", "ekf");
+    if (filter_name == "ukf") {
+      UkfParams up;
+      up.kappa = declare_parameter<double>("ukf_kappa", up.kappa);   // only declared for the UKF: an EKF has no kappa
+      auto u = std::make_unique<Ukf>(p, up);   // u OWNS the new Ukf
+      ukf_ = u.get();                          // a plain, non-owning view, only for llt_failures() in the log.
+                                               // .get() BEFORE the move: after std::move, u is empty (nullptr).
+      ekf_ = std::move(u);                     // ownership moves to ekf_ (a unique_ptr can't be copied, only moved).
+                                               // unique_ptr<Ukf> -> unique_ptr<Ekf> works because a Ukf IS an Ekf.
+    } else if (filter_name == "ekf") {
+      ekf_ = std::make_unique<Ekf>(p);
+    } else {
+      // A typo like filter:=UKF must NOT quietly run the EKF: the bag comparison would then show a perfect "tie"
+      // that compares the EKF with itself. Refusing to start makes the mistake impossible to miss.
+      throw std::invalid_argument("unknown filter parameter: " + filter_name);
+    }
+    RCLCPP_INFO(get_logger(), "filter: %s", filter_name.c_str());   // replay_bag.sh greps for "filter:"
 
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       odom_topic, 50,
@@ -367,6 +394,12 @@ private:
         get_logger(), "wheels %s at t=%.2f, b_hat=%.5f (1-sigma %.1e) rad/s, %d ZUPTs so far",
         still ? "STILL (ZUPT armed)" : "MOVING", t.seconds(), ekf_->bias(),
         std::sqrt(ekf_->covariance()(kB, kB)), zupt_count_);
+      // N3b (step 13): how often the UKF had to fall back to the EKF predict. The agreed rule needs 0 on every graded bag.
+      // Logged here because this block runs at every still/moving change: start, drive start, stop, so the last
+      // line in the log is the final count. ukf_ is nullptr for an EKF, so an EKF never prints it.
+      if (ukf_ != nullptr) {
+        RCLCPP_INFO(get_logger(), "UKF: %d Cholesky fallbacks so far", ukf_->llt_failures());
+      }
     }
     wheels_still_ = still;
     if (slip) {
@@ -439,7 +472,12 @@ private:
     bias_pub_->publish(b);
   }
 
-  std::unique_ptr<Ekf> ekf_;
+  std::unique_ptr<Ekf> ekf_;   // step 13: holds an Ekf or a Ukf
+  // N3a (step 13): a PLAIN pointer to the same object as ekf_ when filter:=ukf, else nullptr.
+  // Why not a second unique_ptr? unique_ptr means "I own it and will delete it". Two owners = deleted twice = crash.
+  // ekf_ is the one owner; ukf_ only looks. It is declared after ekf_, and both live as long as the node, so it
+  // never points at a deleted object.
+  Ukf * ukf_{nullptr};
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_;

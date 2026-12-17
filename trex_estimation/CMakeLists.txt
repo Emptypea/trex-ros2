@@ -14,7 +14,7 @@ find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
 
 # The EKF maths as a library (step 4): used by the tests and by ekf_node.
-add_library(trex_ekf src/ekf.cpp)
+add_library(trex_ekf src/ekf.cpp src/ukf.cpp)
 target_include_directories(trex_ekf PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -48,6 +48,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_ekf test/test_ekf.cpp)
   target_link_libraries(test_ekf trex_ekf)
+
+  ament_add_gtest(test_ukf test/test_ukf.cpp)
+  target_link_libraries(test_ukf trex_ekf)
 endif()
 
 ament_package()

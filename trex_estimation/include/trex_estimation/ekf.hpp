@@ -10,6 +10,11 @@
 // the forward accelerometer reading moves v (a control input, not a state), and the wheel twist is skipped.
 // Still no v_y state: slip_check showed a v_y state integrates a_y spikes (2.17 cm) while v_y = 0 gives 0.19 cm.
 // No ROS in this file on purpose: plain C++ + Eigen, unit-tested without a simulator.
+// Step 13 (UKF): three small changes so that Ukf (ukf.hpp) can inherit from this class and replace ONLY the predict step:
+//   E1  a virtual destructor
+//   E2  predict() and predict_accel() are virtual
+//   E3  process_noise(), params_, x_, P_ are protected instead of private
+// Nothing else changed: no maths, so test_ekf's 16 tests must still pass after these edits.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -48,12 +53,26 @@ class Ekf
 public:
   explicit Ekf(const EkfParams & params);
 
+  // E1 (step 13). The node stores the filter as std::unique_ptr<Ekf>, even when the object inside is a Ukf. When that
+  // pointer is destroyed, C++ calls the destructor of the POINTER's type (Ekf) unless the destructor is virtual.
+  // virtual = "look up the real type at run time", so a Ukf is destroyed as a Ukf (its own members included).
+  // Rule of thumb: a class meant to be inherited from, with any virtual function, gets a virtual destructor.
+  // "= default" means: the compiler writes the body (it has nothing special to clean up).
+  virtual ~Ekf() = default;
+
   void init(const Eigen::VectorXd & x0, const Eigen::MatrixXd & P0);
-  void predict(double dt);
+  // E2 (step 13). virtual = when the node calls ekf_->predict(dt) through its Ekf pointer, C++ checks the REAL object
+  // at run time: an Ekf runs Ekf::predict, a Ukf runs Ukf::predict. Without `virtual` the pointer's type decides
+  // (static dispatch), so the UKF node would silently run the EKF predict and the bags would "tie" perfectly
+  // (paper ex 9, Q7c; test_ukf test 7 catches it).
+  // Only the two predicts are virtual because the UKF only changes predict: every trex sensor has a constant H, and for a
+  // linear h the unscented update IS the Kalman update (paper ex 9, Q5). So update_*() stay shared and non-virtual.
+  // Each function is declared ONCE: two declarations with the same name and arguments (one virtual, one not) is an error.
+  virtual void predict(double dt);
   // Step 10 (S2b): predict with a measured forward acceleration a_x (m/s^2, body frame), used only while
   // the wheels slip. Pose moves exactly as in predict(); then v += a_x dt. Q_vv = (slip_accel_std dt)^2
   // replaces the random-walk accel_std^2 dt, because now the change of v is MEASURED, not guessed.
-  void predict_accel(double dt, double a_x);
+  virtual void predict_accel(double dt, double a_x);   // E2: virtual for the same reason as predict()
 
   void update_odom(double v, double w);   // wheel odometry twist: z = [v, w]
   void update_gyro(double w_meas);        // step 8: z = w + b   (H = [0 0 0 0 1 1])
@@ -75,7 +94,13 @@ public:
   static Eigen::MatrixXd jacobian(const Eigen::VectorXd & x, double dt);       // F = df/dx
   static double wrap_angle(double a);                                         // to (-pi, pi]
 
-private:
+  // E3 (step 13): was `private:`. Who can use what:
+  //   public     everyone (the node, the tests)
+  //   protected  this class AND classes derived from it (Ukf), but still NOT the node: ekf_->x_ = ... won't compile
+  //   private    this class only
+  // Ukf::predict needs Q(dt) (process_noise), params_ (slip_accel_std) and must write x_ and P_, so protected is the
+  // smallest opening that works. The rest of the world still goes through init(), state(), covariance().
+protected:
   Eigen::MatrixXd process_noise(double dt) const;   // Q(dt)
 
   EkfParams params_;
