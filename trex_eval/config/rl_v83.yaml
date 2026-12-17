@@ -1,0 +1,61 @@
+# rl_v83.yaml: robot_localization's EKF on trex, set up to be compared with v8.3 (Project 2, step 12)
+#
+# Lives at: ~/ros2_ws/src/trex_eval/config/rl_v83.yaml   (replay_bag.sh reads it from the source folder,
+#           so there is nothing to install: edit it, save, replay)
+# Started by replay_bag.sh when RL=1, as:
+#   ros2 run robot_localization ekf_node --ros-args -r __node:=ekf_rl \
+#        -r odometry/filtered:=/trex_est/odom_rl --params-file <this file> -p use_sim_time:=true
+#
+# Completed version (2026-12-17). FROZEN once the rule is agreed: no edits after the first graded replay (fails are recorded, not tuned away).
+# The idea of the comparison: SAME inputs, SAME measurement noise R (odom_cov_relay copies v8.3's sigmas),
+# r_l's OWN model and its DEFAULT process noise Q. So the comparison is "my model + my tuning" against
+# "the standard tool, set up the standard way".
+#
+# The top-level key must equal the node name (ekf_rl, from -r __node:=ekf_rl), or ROS ignores the whole file.
+ekf_rl:
+  ros__parameters:
+    frequency: 100.0          # Hz: output rate. Same as v8.3 (one output per odometry message, 100 Hz)
+    sensor_timeout: 0.1       # s: predict-only update if no measurement for this long (r_l default)
+    two_d_mode: true          # forces z, roll, pitch and their rates to 0: trex drives on a flat floor (Q1c)
+    publish_tf: false         # the bag replay has no TF tree to join, and v8.3 publishes none here either
+    print_diagnostics: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_footprint   # trex_diff_drive's child_frame_id. r_l turns every twist into this frame
+    world_frame: odom                 # we estimate in odom (no GPS, no map)
+
+    # The 15-element config vector, the same order for EVERY sensor:
+    #   [x,     y,      z,
+    #    roll,  pitch,  yaw,
+    #    vx,    vy,     vz,
+    #    vroll, vpitch, vyaw,
+    #    ax,    ay,     az]
+    # true = fuse this field of the message. Pick ONLY what v8.3 also uses (Q1a, Q1b).
+
+    odom0: /trex_cont/odom_cov        # the relay's copy (same data, with v8.3's sigmas filled in)
+    # Wheel TWIST only: the odom pose is the integral of this twist, fusing both counts one error twice (Q1a).
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true,  true,  false,
+                   false, false, true,
+                   false, false, false]   # vx, vy (= 0, nonholonomic), vyaw
+    odom0_queue_size: 10
+    odom0_differential: false
+    odom0_relative: false
+
+    imu0: /imu_cov                    # the relay's copy of /imu (gyro z variance filled in)
+    # Gyro yaw rate only. NOT yaw: Gazebo's orientation is ~truth and v8.3 never uses it. No accel (Q1b).
+    imu0_config: [false, false, false,
+                  false, false, false,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]   # vyaw
+    imu0_queue_size: 10
+    imu0_differential: false
+    imu0_relative: false
+    imu0_remove_gravitational_acceleration: true   # unused (no accel fused), kept explicit
+
+    # Rejection thresholds (odom0_twist_rejection_threshold, imu0_twist_rejection_threshold): NOT set, so r_l
+    # rejects nothing (default = infinity). Q5c asks what one of them would do on the split-ice bags.
+    # Process noise Q and initial covariance P0: NOT set, so r_l's defaults are used (Q7).

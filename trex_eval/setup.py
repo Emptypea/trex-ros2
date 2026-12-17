@@ -27,6 +27,7 @@ setup(
                             'run_recorder = trex_eval.run_recorder:main',
                             'imu_stats = trex_eval.imu_stats:main',
                             'gyro_bias_injector = trex_eval.gyro_bias_injector:main',
-                            'gyro_dropout = trex_eval.gyro_dropout:main',],
+                            'gyro_dropout = trex_eval.gyro_dropout:main',
+                            'odom_cov_relay = trex_eval.odom_cov_relay:main',],
     },
 )
