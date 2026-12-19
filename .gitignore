@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 .vscode/
+trex_eval/scripts/mpc_proto*.png
+trex_eval/scripts/run_N*.txt
