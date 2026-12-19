@@ -1,0 +1,39 @@
+# blank_map.yaml: tells map_server how to read blank_map.pgm (Project 3, step 3.0).
+# CHECKED 2026-12-18: TODO 1a and 1b were both correct. Only comments added.
+#
+# WHAT THIS FILE IS
+#   A map in ROS 2 = two files:
+#     blank_map.pgm   the picture: one grey value per cell (made by scripts/make_blank_map.py)
+#     blank_map.yaml  this file: how big a pixel is, where the picture sits, how to read the greys
+#   map_server reads both and publishes /map (nav_msgs/OccupancyGrid).
+#   The global costmap's static_layer copies /map; the planner plans on that costmap.
+#
+# WHY A BLANK MAP
+#   trex has no lidar yet (obstacles are Project 4), so the floor is all free.
+#   Nav2 still needs a map: the global costmap and the planner work on a grid.
+#
+# REMEMBER
+#   The .pgm must exist in maps/ BEFORE colcon build, because install() copies maps/ at build time.
+
+image: blank_map.pgm        # the picture, path relative to THIS yaml file
+
+mode: trinary               # each cell is one of 3 values: free (0), occupied (100), unknown (-1).
+                            # (the other modes, 'scale' and 'raw', keep in-between values)
+
+resolution: 0.05            # TODO 1a: m per pixel. Must match RESOLUTION in make_blank_map.py.
+                            # 400 px x 0.05 m = 20 m per side. Same 0.05 m as the costmaps.
+
+origin: [-10.0, -10.0, 0.0] # TODO 1b: map-frame position (x m, y m, yaw rad) of the picture's
+                            # BOTTOM-LEFT pixel. Square = 20 m wide, so its centre is 10 m right
+                            # and 10 m up from that corner -> corner at (-10, -10) puts map (0, 0),
+                            # where trex spawns, in the middle. With [0, 0, 0] trex would sit on the
+                            # map's corner and any goal with negative x or y would be off the map.
+                            # yaw 0 = picture not rotated.
+
+negate: 0                   # 0: white = free, black = occupied (normal). 1 would flip it.
+
+# How a grey pixel becomes free/occupied (trinary mode, negate 0):
+#   occupancy = (255 - pixel) / 255        white 254 -> 0.004,  black 0 -> 1.0
+occupied_thresh: 0.65       # occupancy above 0.65 -> occupied (lethal cell)
+free_thresh: 0.25           # occupancy below 0.25 -> free. Our 254 gives 0.004: free.
+                            # In between (0.25-0.65) -> unknown.

@@ -1,0 +1,195 @@
+# nav2_params.yaml: settings for every Nav2 node trex uses (Project 3, step 3.0).
+# CHECKED 2026-12-18: TODOs 2-7 all correct. No value changed; comments expanded for later reference.
+#
+# HOW THIS FILE IS READ
+#   The launch file passes this ONE file to every Nav2 node (parameters=[params]).
+#   Each node only reads the top-level block with ITS OWN NAME (map_server:, planner_server:, ...).
+#   "ros__parameters:" (two underscores) is required under each name; ROS ignores anything else.
+#   The costmaps are nodes living INSIDE other nodes (local_costmap inside controller_server,
+#   global_costmap inside planner_server), with their own namespace. Their full name is
+#   /local_costmap/local_costmap, hence the two levels "local_costmap: local_costmap:".
+#
+# FRAMES (same names as Projects 1-2)
+#   map            fixed world frame Nav2 plans in. Here identical to odom (static TF, no AMCL).
+#   odom           where the robot started. trex_diff_drive publishes odom -> base_footprint.
+#   base_footprint the robot, on the ground, under the wheel axle centre.
+#   Chain: map --(static, launch file)--> odom --(trex_diff_drive)--> base_footprint --(URDF)--> links
+#
+# PLUGIN NAMES
+#   Many entries are "<name we choose>: plugin: <package>::<ClassName>". The name is a label
+#   (used by the behaviour tree / other params); the plugin string is the C++ class pluginlib loads.
+#   In step 3.4 your MPC replaces the FollowPath plugin string. Nothing else in Nav2 changes.
+#
+# AFTER EDITING: colcon build --packages-select trex_nav (or build once with --symlink-install).
+
+# ======================================================================== all nodes
+# "/**" = any node name: these two apply to every node in this file.
+/**:
+  ros__parameters:
+    use_sim_time: true              # follow Gazebo's /clock. Without it Nav2 uses wall time, TF
+                                    # looks "too old" and everything times out.
+    enable_stamped_cmd_vel: true    # TODO 2 (correct): trex_diff_drive subscribes to TwistStamped
+                                    # (header + twist). Jazzy's default (false) publishes plain Twist,
+                                    # which trex_diff_drive would silently never receive.
+
+
+# ======================================================================== planner_server
+# Goal -> path (list of poses), drawn on the GLOBAL costmap. Called once per goal (and on replans).
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 20.0   # Hz: only used to warn if planning is slower than this
+    planner_plugins: ["GridBased"]     # label; the default behaviour tree asks for "GridBased"
+    GridBased:
+      plugin: "nav2_navfn_planner::NavfnPlanner"   # NavFn: Dijkstra (or A*) on the costmap grid
+      tolerance: 0.5                # m: if the goal cell is blocked, may end up to 0.5 m short
+      use_astar: false              # Dijkstra: explores more cells, same path on an empty map
+      allow_unknown: true           # may plan through unknown cells (we have none)
+
+# ======================================================================== controller_server
+# Path -> velocity command, controller_frequency times a second. YOUR MPC GOES HERE IN STEP 3.4.
+# Each cycle: get robot pose (TF) + speed (odom_topic) -> plugin's computeVelocityCommands()
+#             -> publish cmd_vel -> goal_checker: arrived? -> progress_checker: stuck?
+controller_server:
+  ros__parameters:
+    controller_frequency: 20.0      # Hz. 0.4 m/s / 20 Hz = 2 cm per cycle (paper ex 10, Q5a)
+    odom_topic: /trex_cont/odom     # TODO 3 (correct): your controller's odometry topic.
+                                    # Nav2 takes only the robot's current SPEED from it.
+                                    # The POSE comes from TF (map/odom -> base_footprint).
+    min_x_velocity_threshold: 0.001 # commands smaller than these are sent as exactly 0
+    min_y_velocity_threshold: 0.5   # diff drive can't move sideways: any vy is zeroed
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3          # s: how long the plugin may keep failing before the goal aborts
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["goal_checker"]
+    controller_plugins: ["FollowPath"]   # label; the default behaviour tree asks for "FollowPath"
+
+    progress_checker:               # "am I stuck?"
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.5 # m: must move at least this far ...
+      movement_time_allowance: 10.0 # s: ... within this long, or the goal is aborted
+
+    goal_checker:                   # "have I arrived?" Judged on ODOMETRY, not ground truth.
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.05       # TODO 4 (your pick): 5 cm = 2.5 controller steps of 2 cm,
+                                    # so trex can't jump over the circle and hunt (Q5b).
+                                    # Done-check limit on ground truth = 0.05 + 0.02 drift = 7 cm.
+      yaw_goal_tolerance: 0.10      # rad (5.7 deg). Turning in place at 1 rad/s = 0.05 rad per
+                                    # cycle -> 2 cycles of margin. Same hunting argument.
+      stateful: true                # once xy is reached, it stays "reached" while trex turns to the
+                                    # final heading (turning in place may wobble xy slightly)
+
+    FollowPath:                     # the controller plugin itself: Regulated Pure Pursuit (RPP)
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"  # TODO 5a (correct)
+      desired_linear_vel: 0.4       # TODO 5b (correct): m/s, your first Project 1 runs
+      lookahead_dist: 0.5           # TODO 5c (correct): m, your path_follower's L_d
+      min_lookahead_dist: 0.3       # only used when velocity-scaled lookahead is on
+      max_lookahead_dist: 0.9       #   "
+      lookahead_time: 1.5           #   "  (L_d = speed x this)
+      use_velocity_scaled_lookahead_dist: false   # off: fixed L_d = 0.5, same as Project 1
+      transform_tolerance: 0.1      # s: how old a TF may be before RPP refuses to use it
+      use_rotate_to_heading: true   # if the path starts > rotate_to_heading_min_angle off our heading,
+      rotate_to_heading_angular_vel: 1.0   # spin in place at 1 rad/s first (P39)
+      rotate_to_heading_min_angle: 0.785   # rad (45 deg)
+      max_angular_accel: 3.2        # rad/s^2 limit on that spin
+      # The "regulated" part (Q7): slow down instead of keeping constant speed
+      use_regulated_linear_velocity_scaling: true      # in tight curves ...
+      regulated_linear_scaling_min_radius: 0.9         # ... where the turn radius is below 0.9 m
+      regulated_linear_scaling_min_speed: 0.25         # never slower than this from curvature
+      use_cost_regulated_linear_velocity_scaling: false   # near obstacles: OFF (none until Project 4)
+      approach_velocity_scaling_dist: 0.6              # near the goal: slow down in the last 0.6 m
+      min_approach_linear_velocity: 0.05               # ... but not below 5 cm/s
+      allow_reversing: false        # never drive backwards
+      use_collision_detection: true # checks the arc ahead against the local costmap
+      max_allowed_time_to_collision_up_to_carrot: 1.0  # s of arc to check
+      max_robot_pose_search_dist: 10.0   # m along the path to search for the closest point to the robot
+
+# ======================================================================== costmaps
+# A costmap = grid, one cost per cell: 0 free ... 253 "robot centre here would touch"
+# ... 254 lethal (wall). Inflation adds a fading cost around walls so paths keep a margin.
+
+# LOCAL costmap: 3 m x 3 m window that moves with the robot. Used by the CONTROLLER.
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      global_frame: odom            # TODO 6a (correct): odom never jumps. On a real robot AMCL
+                                    # corrects map -> odom in jumps; a window in map would jump
+                                    # with it and the controller would see the path shift (Q3b).
+      robot_base_frame: base_footprint
+      update_frequency: 5.0         # Hz: rebuild the grid
+      publish_frequency: 2.0        # Hz: publish it (for RViz)
+      rolling_window: true          # the window is centred on the robot and moves with it
+      width: 3                      # m
+      height: 3                     # m
+      resolution: 0.05              # m per cell, same as the map
+      robot_radius: 0.24            # TODO 7 (correct, your pick): farthest point = rear chassis
+                                    # corners (-0.20, +/-0.125) -> 0.236 m. 0.24 leaves 4 mm;
+                                    # 0.25 would leave 14 mm. Either is fine on an empty map.
+      plugins: ["inflation_layer"]  # no sensors -> no obstacle layer (Project 4 adds one)
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0    # how fast cost fades with distance from a wall (higher = faster)
+        inflation_radius: 0.35      # m: no extra cost beyond this distance from a wall
+
+# GLOBAL costmap: the whole map. Used by the PLANNER.
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      global_frame: map             # TODO 6b (correct): the planner plans in the fixed world frame
+      robot_base_frame: base_footprint
+      update_frequency: 1.0         # Hz: the map doesn't change, so slow is fine
+      publish_frequency: 1.0
+      resolution: 0.05
+      robot_radius: 0.24            # TODO 7 again: same as local
+      track_unknown_space: false    # treat unknown as free (we have no unknown cells anyway)
+      plugins: ["static_layer", "inflation_layer"]   # order matters: copy the map, THEN inflate it
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"   # copies /map from map_server into the grid
+        map_subscribe_transient_local: true      # get the latched /map even if we start after map_server
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.35
+
+# ======================================================================== behavior_server
+# Recovery moves the behaviour tree calls when something fails: spin, back up, drive, wait.
+# They also publish cmd_vel (remapped in the launch file, like the controller's).
+behavior_server:
+  ros__parameters:
+    local_costmap_topic: local_costmap/costmap_raw       # to check a recovery move won't collide
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0           # Hz while a recovery runs
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "wait"]   # labels the BT uses
+    spin:
+      plugin: "nav2_behaviors::Spin"
+    backup:
+      plugin: "nav2_behaviors::BackUp"
+    drive_on_heading:
+      plugin: "nav2_behaviors::DriveOnHeading"
+    wait:
+      plugin: "nav2_behaviors::Wait"
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: base_footprint
+    transform_tolerance: 0.1
+    simulate_ahead_time: 2.0        # s: look this far ahead for collisions
+    max_rotational_vel: 1.0
+    min_rotational_vel: 0.4
+    rotational_acc_lim: 3.2
+
+# ======================================================================== bt_navigator
+# The boss: runs the behaviour tree (plan -> follow -> recover if needed) and serves the
+# /navigate_to_pose ACTION that RViz's "Nav2 Goal" button and ros2 action send_goal use.
+bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_footprint
+    odom_topic: /trex_cont/odom     # TODO 3 again (correct): for the speed in the action's feedback
+    bt_loop_duration: 10            # ms per BT tick
+    default_server_timeout: 20      # ms to wait for a server inside one tick
+    wait_for_service_timeout: 1000  # ms to wait for each action server at startup
+    navigators: ["navigate_to_pose"]   # only "go to one pose" (not "through several poses")
+    navigate_to_pose:
+      plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
+      # No BT xml given -> Nav2's default tree (navigate_to_pose_w_replanning_and_recovery.xml)

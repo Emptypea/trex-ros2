@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>trex_nav</name>
+  <version>0.0.0</version>
+  <description>Nav2 setup for trex: blank map, Nav2 parameters, launch file</description>
+  <maintainer email="147998938+Emptypea@users.noreply.github.com">emptypea</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>nav2_map_server</exec_depend>                       <!-- Loads the blank map YAML/image and publishes it on /map -->
+  <exec_depend>nav2_planner</exec_depend>                          <!-- Runs planner_server (owns global costmap, handles ComputePathToPose) -->
+  <exec_depend>nav2_navfn_planner</exec_depend>                    <!-- Global path-planning plugin (NavFn: Dijkstra / A*) -->
+  <exec_depend>nav2_controller</exec_depend>                       <!-- Runs controller_server (owns local costmap, handles FollowPath, publishes cmd_vel) -->
+  <exec_depend>nav2_regulated_pure_pursuit_controller</exec_depend> <!-- Regulated Pure Pursuit (RPP) path-tracking controller plugin -->
+  <exec_depend>nav2_bt_navigator</exec_depend>                     <!-- Runs bt_navigator (receives goals, coordinates Nav2 via a Behavior Tree) -->
+  <exec_depend>nav2_behaviors</exec_depend>                        <!-- Runs behavior_server (spin, backup, drive-on-heading, wait recoveries) -->
+  <exec_depend>nav2_lifecycle_manager</exec_depend>                <!-- Configures, activates, and monitors Nav2 lifecycle nodes in order -->
+  <exec_depend>nav2_bringup</exec_depend>                          <!-- Standard Nav2 launch files, default configs, and RViz presets -->
+  <exec_depend>tf2_ros</exec_depend>                               <!-- TF2 tools (e.g. static_transform_publisher for fixed map -> odom) -->
+  <exec_depend>rviz2</exec_depend>                                 <!-- 3D visualizer for map, TF, costmaps, paths, and Nav2 Goal tool -->
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
